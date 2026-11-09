@@ -1,0 +1,215 @@
+"""Database tables."""
+from __future__ import annotations
+
+import secrets
+from datetime import datetime
+from typing import Optional
+
+from sqlalchemy import (JSON, Boolean, Column, Float, ForeignKey, Index, Integer, String,
+                        Table, Text, UniqueConstraint)
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from . import clock
+from .db import Base, UTCDateTime
+
+
+def new_id(prefix: str = "") -> str:
+    return prefix + secrets.token_hex(6)
+
+
+# ---- booking state groups -------------------------------------------------
+OCCUPYING = ("scheduled", "starting", "running", "stopping")  # hold GPU time
+LIVE = ("starting", "running", "stopping")                     # processes may exist on the node
+OPEN = OCCUPYING + ("queued",)
+TERMINAL = ("completed", "failed", "cancelled", "node_lost", "expired")
+
+
+class User(Base):
+    __tablename__ = "users"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    email: Mapped[str] = mapped_column(String(255), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(255), default="")
+    picture: Mapped[str] = mapped_column(String(500), default="")
+    role: Mapped[str] = mapped_column(String(20), default="student")  # student|faculty|external|admin
+    status: Mapped[str] = mapped_column(String(20), default="active")  # active|pending|blocked
+    balance: Mapped[int] = mapped_column(Integer, default=0)
+    credit_limit: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=clock.now)
+    last_login_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
+
+    @property
+    def is_internal(self) -> bool:
+        return self.role != "external"
+
+
+class Node(Base):
+    __tablename__ = "nodes"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(100), unique=True)
+    lab: Mapped[str] = mapped_column(String(100), default="")
+    hostname: Mapped[str] = mapped_column(String(200), default="")
+    os: Mapped[str] = mapped_column(String(200), default="")
+    agent_version: Mapped[str] = mapped_column(String(50), default="")
+    runner: Mapped[str] = mapped_column(String(20), default="process")  # process|docker
+    gpu_source: Mapped[str] = mapped_column(String(20), default="nvidia-smi")  # nvidia-smi|simulated
+    cpu_count: Mapped[int] = mapped_column(Integer, default=0)
+    ram_gb: Mapped[int] = mapped_column(Integer, default=0)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    online: Mapped[bool] = mapped_column(Boolean, default=False)
+    admin_state: Mapped[str] = mapped_column(String(20), default="active")  # active|maintenance|disabled
+    last_seen: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
+    offline_since: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
+    rate: Mapped[int] = mapped_column(Integer, default=30)  # credits per GPU-hour
+    allow_external: Mapped[bool] = mapped_column(Boolean, default=False)  # isolated enough for outsiders
+    notes: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=clock.now)
+
+    gpus: Mapped[list["Gpu"]] = relationship(back_populates="node", order_by="Gpu.index",
+                                             cascade="all, delete-orphan", lazy="selectin")
+
+    @property
+    def status(self) -> str:
+        if self.admin_state != "active":
+            return self.admin_state
+        return "online" if self.online else "offline"
+
+
+class Gpu(Base):
+    __tablename__ = "gpus"
+    __table_args__ = (UniqueConstraint("node_id", "index"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    node_id: Mapped[int] = mapped_column(ForeignKey("nodes.id", ondelete="CASCADE"), index=True)
+    index: Mapped[int] = mapped_column(Integer)
+    uuid: Mapped[str] = mapped_column(String(100), default="")
+    name: Mapped[str] = mapped_column(String(200), default="")
+    memory_mb: Mapped[int] = mapped_column(Integer, default=0)
+    healthy: Mapped[bool] = mapped_column(Boolean, default=True)
+    util: Mapped[int] = mapped_column(Integer, default=0)
+    mem_used_mb: Mapped[int] = mapped_column(Integer, default=0)
+    temp_c: Mapped[int] = mapped_column(Integer, default=0)
+    unmanaged_busy: Mapped[bool] = mapped_column(Boolean, default=False)
+    last_sample_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
+    updated_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
+
+    node: Mapped[Node] = relationship(back_populates="gpus")
+
+
+class EnrollmentCode(Base):
+    __tablename__ = "enrollment_codes"
+    code: Mapped[str] = mapped_column(String(20), primary_key=True)
+    label: Mapped[str] = mapped_column(String(100), default="")
+    created_by: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=clock.now)
+    expires_at: Mapped[datetime] = mapped_column(UTCDateTime)
+    used_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
+    node_id: Mapped[Optional[int]] = mapped_column(ForeignKey("nodes.id"), nullable=True)
+
+
+booking_gpus = Table(
+    "booking_gpus", Base.metadata,
+    Column("booking_id", String(20), ForeignKey("bookings.id", ondelete="CASCADE"), primary_key=True),
+    Column("gpu_id", Integer, ForeignKey("gpus.id"), primary_key=True),
+)
+
+
+class Booking(Base):
+    __tablename__ = "bookings"
+    __table_args__ = (Index("ix_bookings_node_status", "node_id", "status"),)
+    id: Mapped[str] = mapped_column(String(20), primary_key=True, default=lambda: new_id("b"))
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    node_id: Mapped[Optional[int]] = mapped_column(ForeignKey("nodes.id"), nullable=True)
+    title: Mapped[str] = mapped_column(String(200), default="")
+    mode: Mapped[str] = mapped_column(String(10), default="reserve")  # reserve|asap
+    status: Mapped[str] = mapped_column(String(20), default="scheduled", index=True)
+
+    gpu_count: Mapped[int] = mapped_column(Integer, default=1)
+    min_memory_mb: Mapped[int] = mapped_column(Integer, default=0)
+    model_filter: Mapped[str] = mapped_column(String(100), default="")
+    node_filter: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    duration_min: Mapped[int] = mapped_column(Integer, default=60)
+
+    start_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
+    end_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
+    planned_end_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
+    eta_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
+    started_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
+    finished_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
+    stop_requested_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
+    last_agent_report_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
+    starting_since: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
+
+    price: Mapped[int] = mapped_column(Integer, default=0)
+    price_hold: Mapped[int] = mapped_column(Integer, default=0)
+    refunded: Mapped[int] = mapped_column(Integer, default=0)
+    priority: Mapped[int] = mapped_column(Integer, default=0)
+
+    workload_type: Mapped[str] = mapped_column(String(20), default="script")  # script|jupyter
+    command: Mapped[str] = mapped_column(Text, default="")
+    image: Mapped[str] = mapped_column(String(200), default="")
+    env: Mapped[dict] = mapped_column(JSON, default=dict)
+    bundle_name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    jupyter_token: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    port: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+
+    exit_code: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    end_reason: Mapped[str] = mapped_column(String(300), default="")
+    log_size: Mapped[int] = mapped_column(Integer, default=0)
+    has_artifacts: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=clock.now)
+
+    user: Mapped[User] = relationship(lazy="joined")
+    node: Mapped[Optional[Node]] = relationship(lazy="joined")
+    gpus: Mapped[list[Gpu]] = relationship(secondary=booking_gpus, lazy="selectin")
+
+
+class LedgerEntry(Base):
+    __tablename__ = "ledger"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    amount: Mapped[int] = mapped_column(Integer)  # +credit / -debit
+    kind: Mapped[str] = mapped_column(String(20))  # topup|bonus|charge|refund|adjust
+    booking_id: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    ref: Mapped[str] = mapped_column(String(100), default="")
+    note: Mapped[str] = mapped_column(String(300), default="")
+    balance_after: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=clock.now)
+
+
+class PaymentIntent(Base):
+    __tablename__ = "payment_intents"
+    id: Mapped[str] = mapped_column(String(30), primary_key=True, default=lambda: new_id("pay_"))
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    amount: Mapped[int] = mapped_column(Integer)
+    provider: Mapped[str] = mapped_column(String(20), default="mock")
+    status: Mapped[str] = mapped_column(String(20), default="pending")  # pending|succeeded|failed|cancelled
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=clock.now)
+    confirmed_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
+
+
+class Setting(Base):
+    __tablename__ = "settings"
+    key: Mapped[str] = mapped_column(String(100), primary_key=True)
+    value: Mapped[str] = mapped_column(Text, default="")
+
+
+class Event(Base):
+    __tablename__ = "events"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    ts: Mapped[datetime] = mapped_column(UTCDateTime, default=clock.now, index=True)
+    level: Mapped[str] = mapped_column(String(10), default="info")
+    kind: Mapped[str] = mapped_column(String(30), default="")
+    message: Mapped[str] = mapped_column(String(500), default="")
+    node_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    booking_id: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    user_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+
+
+class MetricSample(Base):
+    __tablename__ = "metric_samples"
+    __table_args__ = (Index("ix_metric_gpu_ts", "gpu_id", "ts"),)
+    id: Mapped[int] = mapped_column(primary_key=True)
+    ts: Mapped[datetime] = mapped_column(UTCDateTime, default=clock.now)
+    gpu_id: Mapped[int] = mapped_column(Integer)
+    util: Mapped[int] = mapped_column(Integer, default=0)
+    mem_used_mb: Mapped[int] = mapped_column(Integer, default=0)
+    temp_c: Mapped[int] = mapped_column(Integer, default=0)

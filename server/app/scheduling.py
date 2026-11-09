@@ -1,0 +1,339 @@
+"""Booking service: validation, placement, charging, the wait queue and migration.
+
+Two kinds of requests share one placement engine (scheduler_core):
+  reserve  firm slot at a chosen start time; confirmed immediately or rejected with a suggestion
+  asap     "run as soon as possible": starts now if a GPU is free, otherwise waits in the queue
+           (priority + aging, EASY backfilling, shadow reservations protect the queue head)
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import Optional
+
+from sqlalchemy import func, select, text
+from sqlalchemy.orm import Session
+
+from . import clock, events, ledger, lifecycle, pricing, settings_store
+from .config import Settings
+from .models import LIVE, OCCUPYING, OPEN, Booking, Gpu, Node, User, new_id
+from .scheduler_core import (GpuView, NodeView, QueueEntry, Request, ROLE_PRIORITY, commit, eligible_nodes,
+                             find_placement, max_price_rate, plan_queue)
+from .security import new_token
+
+SLOT_MIN = 15
+IMMEDIATE = timedelta(seconds=2)
+WALK_IN_GUARD = timedelta(minutes=5)
+SHADOW_RESERVATIONS = 2
+
+
+class BookingError(Exception):
+    def __init__(self, status: int, message: str, extra: Optional[dict] = None):
+        super().__init__(message)
+        self.status, self.message, self.extra = status, message, extra or {}
+
+
+@dataclass
+class BookingParams:
+    mode: str = "asap"                      # asap | reserve
+    gpus: int = 1
+    minutes: int = 60
+    start_at: Optional[datetime] = None     # reserve only
+    workload_type: str = "script"           # script | jupyter
+    title: str = ""
+    command: str = ""
+    image: str = ""
+    min_memory_mb: int = 0
+    model: str = ""
+    node_id: Optional[int] = None
+    env: dict = field(default_factory=dict)
+    bundle_name: Optional[str] = None
+
+
+def acquire_lock(db: Session) -> None:
+    """SQLite already serialises writers (BEGIN IMMEDIATE); PostgreSQL needs an explicit lock."""
+    if db.bind is not None and db.bind.dialect.name == "postgresql":
+        db.execute(text("SELECT pg_advisory_xact_lock(7461)"))
+
+
+# ---- cluster view -----------------------------------------------------------
+def build_view(db: Session, now: datetime, exclude: frozenset | set = frozenset()) -> list[NodeView]:
+    busy: dict[int, list] = defaultdict(list)
+    for b in db.scalars(select(Booking).where(Booking.status.in_(OCCUPYING))):
+        if b.id in exclude or b.start_at is None or b.end_at is None:
+            continue
+        end = b.end_at
+        if b.status in LIVE:
+            end = max(end, now + timedelta(seconds=60))  # still holds the GPU while it winds down
+        for g in b.gpus:
+            busy[g.id].append((b.start_at, end))
+    views = []
+    for n in db.scalars(select(Node).order_by(Node.id)):
+        gv = [GpuView(g.id, n.id, g.index, g.name, g.memory_mb, list(busy.get(g.id, [])), g.healthy, g.unmanaged_busy)
+              for g in n.gpus]
+        views.append(NodeView(n.id, n.name, gv, online=n.online, admin_active=n.admin_state == "active",
+                              isolated=n.allow_external, rate=n.rate))
+    return views
+
+
+def need_isolation(settings: Settings, role: str) -> bool:
+    return settings.external_requires_isolation and role == "external"
+
+
+def _spec(p) -> tuple[int, int, int, str, Optional[int]]:
+    """(gpus, minutes, min_memory_mb, model filter, pinned node) of a BookingParams or a Booking."""
+    if isinstance(p, Booking):
+        return p.gpu_count, p.duration_min, p.min_memory_mb, p.model_filter, p.node_filter
+    return p.gpus, p.minutes, p.min_memory_mb, p.model, p.node_id
+
+
+def _request(p, role: str, settings: Settings, earliest: datetime, now: datetime, *, exact: bool = False,
+             latest_start: Optional[datetime] = None, guard: bool = False) -> Request:
+    gpus, minutes, mem, model, node_id = _spec(p)
+    return Request(
+        gpus=gpus, duration=timedelta(minutes=minutes), earliest=earliest, exact=exact, min_memory_mb=mem,
+        model_substr=model, node_id=node_id, need_isolation=need_isolation(settings, role),
+        latest_start=latest_start, now=now, walk_in_guard=WALK_IN_GUARD if guard else timedelta(0))
+
+
+# ---- validation -------------------------------------------------------------
+def validate(db: Session, user: User, p: BookingParams, now: datetime, *, check_open_limit: bool = True) -> None:
+    g = lambda k: settings_store.get_int(db, k)  # noqa: E731
+    if user.status != "active":
+        raise BookingError(403, "Your account is not active")
+    if p.mode not in ("asap", "reserve"):
+        raise BookingError(400, "mode must be 'asap' or 'reserve'")
+    if p.workload_type not in ("script", "jupyter"):
+        raise BookingError(400, "workload must be 'script' or 'jupyter'")
+    if not 1 <= p.gpus <= g("max_gpus_per_booking"):
+        raise BookingError(400, f"You can book 1 to {g('max_gpus_per_booking')} GPUs at a time")
+    if p.minutes % SLOT_MIN != 0 or not g("min_booking_minutes") <= p.minutes <= g("max_booking_minutes"):
+        raise BookingError(400, f"Duration must be a multiple of {SLOT_MIN} minutes between "
+                                f"{g('min_booking_minutes')} and {g('max_booking_minutes')}")
+    if p.mode == "reserve":
+        if p.start_at is None:
+            raise BookingError(400, "start_at is required for a reservation")
+        if p.start_at.minute % SLOT_MIN or p.start_at.second or p.start_at.microsecond:
+            raise BookingError(400, f"Start time must be on a {SLOT_MIN}-minute boundary")
+        if p.start_at < now - timedelta(seconds=1):
+            raise BookingError(400, "Start time is in the past")
+        if p.start_at > now + timedelta(days=g("max_advance_days")):
+            raise BookingError(400, f"You can reserve at most {g('max_advance_days')} days ahead")
+    if p.workload_type == "script" and not p.command.strip():
+        raise BookingError(400, "Enter the command to run (for example: python train.py)")
+    if check_open_limit:
+        open_count = db.scalar(select(func.count()).select_from(Booking)
+                               .where(Booking.user_id == user.id, Booking.status.in_(OPEN))) or 0
+        if open_count >= g("max_open_bookings_per_user"):
+            raise BookingError(429, f"You already have {open_count} open bookings (limit {g('max_open_bookings_per_user')})")
+
+
+# ---- quote ------------------------------------------------------------------
+def quote(db: Session, settings: Settings, user: User, p: BookingParams, now: Optional[datetime] = None) -> dict:
+    now = now or clock.now()
+    validate(db, user, p, now, check_open_limit=False)
+    nodes = build_view(db, now)
+    strategy = settings_store.get(db, "scheduler_strategy")
+    pct = pricing.multiplier_pct(db, user.role)
+    out: dict = {"ok": False, "price": 0, "message": "", "start_at": None, "end_at": None, "node": None,
+                 "starts_now": False, "queued": False, "multiplier_pct": pct}
+    probe = _request(p, user.role, settings, now, now)
+    if not eligible_nodes(nodes, probe):
+        out["message"] = "No node can serve this request (too many GPUs, memory, or an unavailable model/node)"
+        return out
+    if p.mode == "reserve":
+        pl = find_placement(nodes, _request(p, user.role, settings, p.start_at, now, exact=True), strategy)
+        if pl is None:
+            alt = find_placement(nodes, _request(p, user.role, settings, p.start_at, now), strategy)
+            out["message"] = "That time is not available"
+            if alt:
+                out["suggestion"] = {"start_at": clock.iso(alt.start), "node": _node_name(nodes, alt.node_id)}
+            return out
+    else:
+        pl, starts_now = _plan_for_new(db, settings, user, p, nodes, now, strategy)
+        if pl is None:
+            out.update(ok=True, queued=True, message="All matching GPUs are busy - you will join the queue",
+                       price=pricing.compute_price(max_price_rate(nodes, probe), p.gpus, p.minutes, pct))
+            return out
+        if not starts_now:
+            out.update(ok=True, queued=True, start_at=clock.iso(pl.start), end_at=clock.iso(pl.end),
+                       node=_node_name(nodes, pl.node_id), gpu_ids=pl.gpu_ids, message="Estimated start (queue)",
+                       price=pricing.compute_price(max_price_rate(nodes, probe), p.gpus, p.minutes, pct))
+            return out
+    rate = next(n.rate for n in nodes if n.id == pl.node_id)
+    out.update(ok=True, price=pricing.compute_price(rate, p.gpus, p.minutes, pct), rate=rate,
+               start_at=clock.iso(pl.start), end_at=clock.iso(pl.end), node=_node_name(nodes, pl.node_id),
+               gpu_ids=pl.gpu_ids, starts_now=p.mode == "asap", queued=False,
+               message="Starts immediately" if p.mode == "asap" else "Slot available")
+    return out
+
+
+def _plan_for_new(db: Session, settings: Settings, user: User, p: BookingParams, nodes: list[NodeView],
+                  now: datetime, strategy: str):
+    """Where would a NEW as-soon-as-possible request land, given everybody already waiting?"""
+    entries = _queue_entries(db, settings, now)
+    entries.append(QueueEntry("__new__", user.role, now, _request(p, user.role, settings, now, now, guard=True)))
+    plan = plan_queue(nodes, entries, now, settings_store.get(db, "queue_policy"),
+                      float(settings_store.get(db, "queue_aging_per_min") or 0), strategy, SHADOW_RESERVATIONS, IMMEDIATE)
+    return plan["__new__"]
+
+
+def _queue_entries(db: Session, settings: Settings, now: datetime) -> list[QueueEntry]:
+    return [QueueEntry(b.id, b.user.role, b.created_at, _request(b, b.user.role, settings, now, now, guard=True))
+            for b in db.scalars(select(Booking).where(Booking.status == "queued"))]
+
+
+def _node_name(nodes: list[NodeView], node_id: int) -> str:
+    return next((n.name for n in nodes if n.id == node_id), "")
+
+
+# ---- creation -----------------------------------------------------------------
+def create_booking(db: Session, settings: Settings, user: User, p: BookingParams) -> Booking:
+    now = clock.now()
+    acquire_lock(db)
+    db.refresh(user)
+    validate(db, user, p, now)
+    nodes = build_view(db, now)
+    strategy = settings_store.get(db, "scheduler_strategy")
+    pct = pricing.multiplier_pct(db, user.role)
+    probe = _request(p, user.role, settings, now, now)
+    if not eligible_nodes(nodes, probe):
+        raise BookingError(409, "No node can serve this request (too many GPUs, memory, or an unavailable model/node)")
+
+    if p.mode == "reserve":
+        pl = find_placement(nodes, _request(p, user.role, settings, p.start_at, now, exact=True), strategy)
+        if pl is None:
+            alt = find_placement(nodes, _request(p, user.role, settings, p.start_at, now), strategy)
+            extra = {"suggestion": {"start_at": clock.iso(alt.start), "node": _node_name(nodes, alt.node_id)}} if alt else {}
+            raise BookingError(409, "That time slot is no longer available", extra)
+        return _materialize(db, user, p, pl, pct, nodes)
+
+    # "as soon as possible": every request joins the queue, then the planner decides (priority, aging,
+    # backfilling) - so a newcomer can never barge in front of people who are already waiting.
+    hold = pricing.compute_price(max_price_rate(nodes, probe), p.gpus, p.minutes, pct)
+    if ledger.available(db, user) < hold:
+        raise BookingError(402, "Not enough credits", {"needed": hold, "available": ledger.available(db, user)})
+    b = _new_booking(user, p, status="queued")
+    b.price_hold = hold
+    db.add(b)
+    db.flush()
+    events.record(db, "job", f"'{b.title}' requested by {user.email}", booking_id=b.id, user_id=user.id)
+    schedule_queue(db, settings, now)
+    return b
+
+
+def _new_booking(user: User, p: BookingParams, status: str) -> Booking:
+    title = p.title.strip() or ("JupyterLab" if p.workload_type == "jupyter" else "Training job")
+    return Booking(
+        id=new_id("b"), user_id=user.id, title=title[:200], mode=p.mode, status=status, gpu_count=p.gpus,
+        min_memory_mb=p.min_memory_mb, model_filter=p.model, node_filter=p.node_id, duration_min=p.minutes,
+        priority=ROLE_PRIORITY.get(user.role, 0), workload_type=p.workload_type, command=p.command.strip(),
+        image=p.image.strip(), env=p.env or {}, bundle_name=p.bundle_name,
+        jupyter_token=new_token(16) if p.workload_type == "jupyter" else None, created_at=clock.now())
+
+
+def _materialize(db: Session, user: User, p: BookingParams, pl, pct: int, nodes: list[NodeView]) -> Booking:
+    node = db.get(Node, pl.node_id)
+    price = pricing.compute_price(node.rate, p.gpus, p.minutes, pct)
+    if price > 0 and ledger.available(db, user) < price:
+        raise BookingError(402, "Not enough credits", {"needed": price, "available": ledger.available(db, user)})
+    b = _new_booking(user, p, status="scheduled")
+    b.node, b.start_at, b.end_at, b.planned_end_at, b.price = node, pl.start, pl.end, pl.end, price
+    b.gpus = [db.get(Gpu, gid) for gid in pl.gpu_ids]
+    db.add(b)
+    db.flush()
+    if price > 0:
+        try:
+            ledger.post(db, user.id, -price, "charge", booking_id=b.id,
+                        note=f"{p.gpus} GPU x {p.minutes} min on {node.name}")
+        except ledger.InsufficientCredits:
+            raise BookingError(402, "Not enough credits", {"needed": price})
+    commit(nodes, pl)
+    events.record(db, "job", f"'{b.title}' booked on {node.name} for {user.email}" +
+                  (" (starts now)" if p.mode == "asap" else ""), node_id=node.id, booking_id=b.id, user_id=user.id)
+    return b
+
+
+# ---- the wait queue (EASY backfilling) -----------------------------------------
+def schedule_queue(db: Session, settings: Settings, now: datetime) -> int:
+    """Start queued bookings that fit now. Returns how many were started."""
+    queued = db.scalars(select(Booking).where(Booking.status == "queued")).all()
+    if not queued:
+        return 0
+    acquire_lock(db)
+    max_wait = timedelta(minutes=settings_store.get_int(db, "queue_max_wait_minutes"))
+    live = []
+    for b in queued:
+        if now - b.created_at > max_wait:
+            lifecycle.finish(db, b, now, "expired", "Waited too long in the queue - nothing was charged", refund=0)
+        else:
+            live.append(b)
+    if not live:
+        return 0
+    nodes = build_view(db, now)
+    by_id = {b.id: b for b in live}
+    entries = [QueueEntry(b.id, b.user.role, b.created_at, _request(b, b.user.role, settings, now, now, guard=True))
+               for b in live]
+    plan = plan_queue(nodes, entries, now, settings_store.get(db, "queue_policy"),
+                      float(settings_store.get(db, "queue_aging_per_min") or 0),
+                      settings_store.get(db, "scheduler_strategy"), SHADOW_RESERVATIONS, IMMEDIATE)
+    started = 0
+    for key, (pl, starts_now) in plan.items():
+        b = by_id[key]
+        if pl is None:
+            if b.eta_at is not None:
+                b.eta_at = None
+        elif starts_now:
+            started += 1 if _start_queued(db, b, pl, now) else 0
+        elif b.eta_at is None or abs((b.eta_at - pl.start).total_seconds()) > 60:
+            b.eta_at = pl.start  # only write when the estimate really moved
+    return started
+
+
+def _start_queued(db: Session, b: Booking, pl, now: datetime) -> bool:
+    node = db.get(Node, pl.node_id)
+    pct = pricing.multiplier_pct(db, b.user.role)
+    price = pricing.compute_price(node.rate, b.gpu_count, b.duration_min, pct)
+    b.price_hold = 0
+    if price > 0 and ledger.available(db, b.user) < price:
+        lifecycle.finish(db, b, now, "expired", "Not enough credits when a GPU became free", refund=0)
+        return False
+    b.status, b.node, b.start_at, b.end_at, b.planned_end_at = "scheduled", node, pl.start, pl.end, pl.end
+    b.price, b.eta_at = price, None
+    b.gpus = [db.get(Gpu, gid) for gid in pl.gpu_ids]
+    db.flush()
+    if price > 0:
+        ledger.post(db, b.user_id, -price, "charge", booking_id=b.id, note=f"{b.gpu_count} GPU x {b.duration_min} min on {node.name}")
+    events.record(db, "job", f"'{b.title}' left the queue and starts on {node.name}", node_id=node.id, booking_id=b.id,
+                  user_id=b.user_id)
+    return True
+
+
+# ---- fault tolerance: move reservations away from unavailable nodes -----------------
+def migrate_reservations(db: Session, settings: Settings, node: Node, now: datetime) -> int:
+    """Re-place future reservations of an unavailable node on other nodes (same time, same size)."""
+    moved = 0
+    bookings = db.scalars(select(Booking).where(Booking.node_id == node.id, Booking.status == "scheduled")).all()
+    if not bookings:
+        return 0
+    strategy = settings_store.get(db, "scheduler_strategy")
+    for b in sorted(bookings, key=lambda x: x.start_at):
+        if b.node_filter is not None:
+            continue  # the user insisted on this node
+        nodes = [n for n in build_view(db, now, exclude={b.id}) if n.id != node.id]
+        start = max(b.start_at, now)
+        end_len = timedelta(minutes=b.duration_min)
+        req = _request(b, b.user.role, settings, start, now, exact=True)
+        pl = find_placement(nodes, req, strategy)
+        if pl is None:
+            continue
+        new_node = db.get(Node, pl.node_id)
+        old = node.name
+        b.node, b.start_at, b.end_at, b.planned_end_at = new_node, pl.start, pl.start + end_len, pl.start + end_len
+        b.gpus = [db.get(Gpu, gid) for gid in pl.gpu_ids]
+        db.flush()
+        events.record(db, "failover", f"Booking '{b.title}' moved from {old} to {new_node.name}", level="warn",
+                      node_id=new_node.id, booking_id=b.id, user_id=b.user_id)
+        moved += 1
+    return moved
