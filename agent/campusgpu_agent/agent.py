@@ -7,7 +7,7 @@ import threading
 
 import psutil
 
-from . import __version__
+from . import __version__, full_version
 from .api import ServerClient, ServerError
 from .config import AgentConfig
 from .gpu import NvidiaSmiProbe, SimulatedProbe, mark_unmanaged
@@ -27,12 +27,15 @@ def make_probe(cfg: AgentConfig):
 class Agent:
     def __init__(self, cfg: AgentConfig) -> None:
         self.cfg = cfg
+        self.version = full_version()  # fingerprint of the code this process loaded (the portal offers updates)
         self.client = ServerClient(cfg.server, cfg.node_token, verify=cfg.verify_tls)
         self.probe = make_probe(cfg)
         self.jobs = JobManager(cfg, self.client)
         self.tunnel = TunnelClient(cfg, self.jobs)
         self.stop = threading.Event()
         self._last_error = ""
+        self._announced = False
+        self.gpu_count = 0
         self.interval = cfg.heartbeat_seconds
 
     def read_gpus(self) -> list[dict]:
@@ -41,10 +44,12 @@ class Agent:
         return mark_unmanaged(gpus, managed)
 
     def heartbeat_once(self) -> dict:
+        gpus = self.read_gpus()
+        self.gpu_count = len(gpus)
         payload = {
-            "gpus": self.read_gpus(),
+            "gpus": gpus,
             "running": self.jobs.report(),
-            "agent_version": __version__,
+            "agent_version": self.version,
             "cpu_count": os.cpu_count() or 0,
             "ram_gb": round(psutil.virtual_memory().total / 2**30),
         }
@@ -57,12 +62,15 @@ class Agent:
 
     def run(self) -> None:
         log.info("CampusGPU agent %s starting: node=%s server=%s runner=%s gpus=%s",
-                 __version__, self.cfg.name, self.cfg.server, self.cfg.runner, self.cfg.gpu_source)
+                 self.version, self.cfg.name, self.cfg.server, self.cfg.runner, self.cfg.gpu_source)
         self.tunnel.start()
         delay = 1.0
         while not self.stop.is_set():
             try:
                 self.heartbeat_once()
+                if not self._announced:  # the installer waits for this line
+                    self._announced = True
+                    log.info("CONNECTED to the server as '%s' with %d GPU(s)", self.cfg.name, self.gpu_count)
                 if self._last_error:
                     log.info("connection to server restored")
                     self._last_error = ""

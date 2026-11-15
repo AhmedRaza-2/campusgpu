@@ -91,7 +91,13 @@ export function fmtIn(iso?: string | null): string {
 
 export const gb = (mb: number) => `${Math.round(mb / 1024)} GB`;
 
-export const credits = (n: number) => `${n.toLocaleString()} credit${Math.abs(n) === 1 ? "" : "s"}`;
+/** A unique id per booking attempt, so a double click or a retried request never books twice. */
+export function newRequestId(): string {
+  if (typeof crypto !== "undefined" && "randomUUID" in crypto) return crypto.randomUUID();
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
+}
+
+export const credits =(n: number) => `${n.toLocaleString()} credit${Math.abs(n) === 1 ? "" : "s"}`;
 
 export const STATUS_LABEL: Record<string, string> = {
   queued: "Waiting for a GPU",

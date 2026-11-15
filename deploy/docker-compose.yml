@@ -1,0 +1,35 @@
+# CampusGPU on one Linux server: the app, and Caddy in front of it for HTTPS.
+# Started by setup-server.sh. Settings and secrets are in deploy/.env (created by that script).
+name: campusgpu
+services:
+  app:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: campusgpu:latest
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - cgpu-data:/data          # database, uploads, results: survives updates
+    expose:
+      - "8000"                   # only Caddy can reach the app; nothing else is published
+
+  caddy:
+    image: caddy:2.8
+    restart: unless-stopped
+    ports:
+      - "${CGPU_HTTP_PORT:-80}:80"
+      - "${CGPU_HTTPS_PORT:-443}:443"
+    environment:
+      CGPU_DOMAIN: ${CGPU_DOMAIN}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data         # the HTTPS certificates
+      - caddy-config:/config
+    depends_on:
+      - app
+
+volumes:
+  cgpu-data:
+  caddy-data:
+  caddy-config:

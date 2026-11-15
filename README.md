@@ -36,6 +36,42 @@ Semester project for Parallel & Distributed Computing. The plan we built against
 - **Admin**: lab PCs, enrolment codes, people and roles, prices and queue policy, utilization,
   activity feed.
 
+## Put it online for good (recommended)
+
+The website runs on a small free cloud server (Azure for Students: no credit card) with a fixed
+`https://` address. Nobody keeps a server window open. One command from this laptop installs or
+updates it:
+
+```bat
+deploy\deploy.cmd azureuser@SERVER -Domain SERVER-NAME -AdminEmail you@gmail.com -KeyFile key.pem
+```
+
+Step by step: [docs/HOSTING.md](docs/HOSTING.md). On the site:
+- People join with the invite link and then sign in with email and password.
+- GPU owners use **Share a GPU**.
+- Users click **Open JupyterLab**, or book a script. A script can run once, try several settings at
+  once, or be split across several GPUs.
+
+## Try it with a real GPU PC somewhere else (quick test from your laptop)
+
+1. On the server PC, double-click **`start-server.cmd`**. It sets everything up, opens a public
+   address, and prints a link with a test key.
+2. Sign in as **Lab admin**, go to **Admin > Lab PCs > Add a lab PC**, and send the setup link to
+   the PC that has the GPU.
+3. On that PC, open the link, double-click the file, and allow administrator rights. When it says
+   *Done*, the GPU is in the pool.
+4. Anyone with the key opens the link, signs in and clicks **Open JupyterLab**.
+
+Step-by-step guide with tests to try: [docs/REMOTE_TEST.md](docs/REMOTE_TEST.md).
+
+Anyone with a GPU can also add their own computer under **Share a GPU**. They set when it is
+shared and its price, and they earn credits when others use it. Users get a few safeguards:
+- Sessions that hold a GPU without using it are released, and the unused time is refunded.
+- A double click never books twice.
+- *Try several settings at once* runs one job per GPU across all free PCs at once.
+- *Split the work across several GPUs* gives each GPU its own slice of the data and merges the
+  results into one file.
+
 ## Run the demo (one PC, no GPU needed)
 
 Needs Python 3.11+ and Node 18+ (Node only to build the portal).
@@ -78,8 +114,8 @@ running jobs and a reservation. Jobs really run (on the CPU), so you see real ou
 ## Tests and measurements
 
 ```powershell
-cd server; python -m pytest -q; cd ..                # 83 tests: scheduler, bookings, money, lifecycle, admin
-python -m pytest tests_e2e -q -p no:cacheprovider     # 10 end-to-end tests: real server, agent, jobs, JupyterLab
+cd server; python -m pytest -q; cd ..                # 140 tests: scheduler, bookings, money, sign-in, sharing, splits, re-runs
+python -m pytest tests_e2e -q -p no:cacheprovider     # 13 end-to-end tests: real server, agents, jobs, JupyterLab, splits, a crashed PC
 python tools/simulate.py --days 14 --load 0.7,1.0,1.2 # scheduling policies compared
 python tools/loadtest.py                              # 50 lab PCs, 25 users against a real server
 ```
@@ -98,7 +134,8 @@ no double bookings).
 | `tests_e2e/` | End-to-end tests with a real server process, agents and jobs |
 | `tools/` | Scheduler simulator, load test, screenshot helper |
 | `scripts/` | Demo launcher and lab PC controls |
-| `docs/` | [Plan](docs/PLAN.md), [deployment](docs/DEPLOYMENT.md), [PDC concepts](docs/PDC_CONCEPTS.md), results |
+| `deploy/` | Docker Compose + Caddy (HTTPS) for the cloud server, `deploy.cmd` to install or update it from Windows |
+| `docs/` | [Plan](docs/PLAN.md), [hosting](docs/HOSTING.md), [deployment](docs/DEPLOYMENT.md), [PDC concepts](docs/PDC_CONCEPTS.md), results |
 
 ## Status and known limits
 

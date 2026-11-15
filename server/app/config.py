@@ -19,13 +19,21 @@ class Settings(BaseSettings):
     web_dist: str = ""  # folder with the built React app (auto-detected when empty)
 
     # --- identity -----------------------------------------------------
+    # A permanent site on the internet: accounts have passwords, a new account needs the invite key
+    # (CGPU_DEV_LOGIN_KEY) once, and there is no "try it as" role picker. Admins come from admin_emails.
+    public_site: bool = False
+    invite_key: str = ""  # public site: needed once to create an account (falls back to dev_login_key)
     dev_login: bool = False
+    # When set, dev login (the "test sign-in") also needs this key. Always set it when the server is
+    # reachable from the internet, otherwise anybody could sign in as an admin.
+    dev_login_key: str = ""
     google_client_id: str = ""
     google_client_secret: str = ""
     # Comma / newline separated rules. Examples:
     #   @uni.edu.pk            every address at that domain (sub-domains too)
     #   someone@gmail.com      one exact address
     #   regex:\.pgc@gmail\.com$  any regular expression (case-insensitive)
+    #   *                      every address (for tests; everybody counts as a university member)
     uni_email_rules: str = ""
     faculty_email_rules: str = ""
     admin_emails: str = ""
@@ -58,8 +66,16 @@ class Settings(BaseSettings):
             return self.database_url
         return "sqlite:///" + (self.data_path() / "campusgpu.db").as_posix()
 
+    def account_key(self) -> str:
+        """The key a new account needs: the invite key on a public site, the test key otherwise."""
+        return self.invite_key or self.dev_login_key
+
     def admin_list(self) -> list[str]:
         return [e.strip().lower() for e in re.split(r"[,\n;\s]+", self.admin_emails) if e.strip()]
+
+
+def rules_allow_all(rules: str) -> bool:
+    return any(r.strip() == "*" for r in re.split(r"[,\n;]+", rules or ""))
 
 
 def email_matches(email: str, rules: str) -> bool:
@@ -72,6 +88,8 @@ def email_matches(email: str, rules: str) -> bool:
         rule = raw.strip()
         if not rule:
             continue
+        if rule == "*":
+            return True
         if rule.lower().startswith("regex:"):
             try:
                 if re.search(rule[6:], email, re.IGNORECASE):

@@ -95,6 +95,11 @@ unless `CGPU_ALLOW_EXTERNAL=true` (then an admin approves each outsider).
 
 ## 4. Lab PCs
 
+**Simplest:** in the portal go to **Admin > Lab PCs > Add a lab PC**, then open the setup link on
+the lab PC (or paste the one-line command). It downloads the agent from the server and runs the
+installer below, including Python, and PyTorch + JupyterLab if you ticked the box. The manual
+steps that follow are for when you prefer to prepare things yourself.
+
 Per lab PC (Windows 10/11 with an NVIDIA GPU):
 
 1. Install the latest **NVIDIA driver**. Check with `nvidia-smi` in a terminal.
@@ -134,7 +139,7 @@ To remove the agent: `powershell -ExecutionPolicy Bypass -File uninstall_agent.p
 
 ## 5. Before going live
 
-- [ ] `CGPU_DEV_LOGIN=false`
+- [ ] `CGPU_DEV_LOGIN=false` (`start-server.cmd` is for tests only: it turns on the test sign-in, protected by a key)
 - [ ] Google sign-in works and `CGPU_UNI_EMAIL_RULES` matches your university addresses
 - [ ] HTTPS in front of the server, `CGPU_COOKIE_SECURE=true`
 - [ ] Prices and limits reviewed under Admin > Settings

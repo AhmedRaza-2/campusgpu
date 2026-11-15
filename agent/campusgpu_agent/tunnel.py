@@ -9,10 +9,14 @@ import asyncio
 import base64
 import json
 import logging
+import socket
+import ssl
 import threading
 
 import httpx
 import websockets
+
+from .api import use_ipv6
 
 log = logging.getLogger("campusgpu.tunnel")
 
@@ -57,8 +61,13 @@ class TunnelClient(threading.Thread):
         delay, last_error = 1.0, ""
         while not self.stop_event.is_set():
             try:
+                extra = {} if use_ipv6() else {"family": socket.AF_INET}   # see api.transport()
+                if self.ws_url().startswith("wss://") and not self.cfg.verify_tls:  # --insecure: self-signed certificate
+                    ctx = ssl.create_default_context()
+                    ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+                    extra["ssl"] = ctx
                 async with websockets.connect(self.ws_url(), additional_headers={"Authorization": f"Bearer {self.cfg.node_token}"},
-                                              max_size=None, ping_interval=20, ping_timeout=20, open_timeout=15) as ws:
+                                              max_size=None, ping_interval=20, ping_timeout=20, open_timeout=30, **extra) as ws:
                     self._ws = ws
                     self.connected, delay, last_error = True, 1.0, ""
                     log.info("session tunnel connected")

@@ -1,0 +1,5 @@
+# Caddy gets and renews a free HTTPS certificate (Let's Encrypt) for the domain by itself.
+# WebSockets (GPU PCs, JupyterLab) and large uploads pass straight through.
+{$CGPU_DOMAIN} {
+	reverse_proxy app:8000
+}

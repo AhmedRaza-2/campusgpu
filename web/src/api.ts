@@ -14,17 +14,22 @@ export interface Me {
   is_internal: boolean;
   created_at?: string;
   last_login_at?: string | null;
+  sign_in?: "google" | "password" | "";
 }
 
 export interface AuthConfig {
   app_name: string;
   google: boolean;
   dev_login: boolean;
+  dev_login_key_required: boolean;
+  password_login: boolean;
+  invite_key_required: boolean;
   allow_external: boolean;
+  allow_all: boolean;
   uni_rules_configured: boolean;
 }
 
-export type GpuState = "free" | "allocated" | "offline" | "maintenance" | "disabled" | "unhealthy";
+export type GpuState = "free" | "allocated" | "offline" | "maintenance" | "disabled" | "unhealthy" | "off_hours";
 
 export interface Gpu {
   id: number;
@@ -54,9 +59,15 @@ export interface NodeInfo {
   gpus: Gpu[];
   tunnel: boolean;
   free_gpus: number;
+  owner_name: string | null;
+  owner_email?: string | null;
+  share_start_min: number | null;
+  share_end_min: number | null;
+  shared_now: boolean;
   hostname?: string;
   os?: string;
   agent_version?: string;
+  agent_outdated?: boolean;
   cpu_count?: number;
   ram_gb?: number;
   admin_state?: string;
@@ -123,6 +134,71 @@ export interface Booking {
   image?: string;
   session_url?: string;
   user?: { id: number; email: string; name: string; role: Role };
+  group_id: string | null;
+  attempt: number;
+  retry_of: string | null;
+  retried_by: string | null;
+  idle_release_at: string | null;
+}
+
+/** A setup link for adding a GPU computer (admin lab PC or a user's own computer). */
+export interface CodeInfo {
+  code: string;
+  label: string;
+  expires_at: string;
+  server: string;
+  reach: "this-computer" | "local-network" | "internet";
+  no_admin: boolean;
+  join_command: string;
+  join_file_url: string;
+  register_command: string;
+  installer_command: string;
+}
+
+export interface CodeStatus { status: "waiting" | "connected" | "expired"; node: NodeInfo | null }
+
+export interface SharedNode extends NodeInfo {
+  sharing: "on" | "paused" | "off";
+  earned: number;
+  sessions_served: number;
+  gpu_hours_served: number;
+  running_now: number;
+}
+
+export interface ShareInfo {
+  can_share: boolean;
+  owner_share_pct: number;
+  max_rate: number;
+  default_rate: number;
+  update_command: string;
+  update_file_url: string;
+}
+
+export interface RunGroup {
+  group_id: string;
+  title: string;
+  kind: "sweep" | "split";
+  runs: (Booking & { args: string; part: number })[];
+  replaced: (Booking & { part: number })[];   // attempts lost with their PC and re-run elsewhere
+  stats: GroupStats;
+}
+
+/** How well a parallel run went, measured from the parts' real start and end times. */
+export interface GroupStats {
+  parts: number;
+  completed: number;
+  running: number;
+  waiting: number;
+  failed: number;
+  retries: number;
+  busy_s: number;      // GPU time of all parts together (= one GPU doing them in turn)
+  wall_s: number;      // first start -> last finish
+  wasted_s: number;    // GPU time lost with failed PCs (re-done)
+  wait_s: number;      // request -> first part started
+  speedup: number | null;
+  efficiency: number | null;
+  imbalance: number | null;
+  done: boolean;
 }
 
 export interface Quote {
@@ -182,7 +258,7 @@ export interface TimelineData {
     name: string;
     memory_mb: number;
     node_status: string;
-    busy: { start: string; end: string; mine: boolean; title: string; status: string; booking_id: string | null }[];
+    busy: { start: string; end: string; mine: boolean; title: string; status: string; booking_id: string | null; closed?: boolean }[];
   }[];
 }
 

@@ -13,6 +13,7 @@ def user_dict(u: User) -> dict:
         "id": u.id, "email": u.email, "name": u.name, "picture": u.picture, "role": u.role,
         "status": u.status, "balance": u.balance, "credit_limit": u.credit_limit,
         "is_internal": u.is_internal, "created_at": iso(u.created_at), "last_login_at": iso(u.last_login_at),
+        "sign_in": "google" if u.password_hash == "!google" else "password" if u.password_hash else "",
     }
 
 
@@ -26,7 +27,10 @@ def gpu_dict(g: Gpu, state: str = "free", busy_until: Optional[datetime] = None)
 
 def node_dict(n: Node, gpu_states: Optional[dict[int, tuple[str, Optional[datetime]]]] = None,
               tunnel_connected: bool = False, admin: bool = False) -> dict:
+    from . import clock
+    from .scheduling import shared_now
     gpu_states = gpu_states or {}
+    open_now = shared_now(n, clock.now())
     gpus = []
     for g in n.gpus:
         state, until = gpu_states.get(g.id, ("free", None))
@@ -36,17 +40,24 @@ def node_dict(n: Node, gpu_states: Optional[dict[int, tuple[str, Optional[dateti
             state = "offline"
         elif not g.healthy:
             state = "unhealthy"
+        elif state == "free" and not open_now:
+            state = "off_hours"
         gpus.append(gpu_dict(g, state, until))
     data = {
         "id": n.id, "name": n.name, "lab": n.lab, "status": n.status, "runner": n.runner,
         "gpu_source": n.gpu_source, "rate": n.rate, "allow_external": n.allow_external,
         "last_seen": iso(n.last_seen), "gpus": gpus, "tunnel": tunnel_connected,
         "free_gpus": sum(1 for g in gpus if g["state"] == "free"),
+        "owner_name": (n.owner.name or n.owner.email.split("@")[0]) if n.owner else None,
+        "share_start_min": n.share_start_min, "share_end_min": n.share_end_min, "shared_now": open_now,
     }
     if admin:
+        from .agent_build import is_outdated
         data.update({"hostname": n.hostname, "os": n.os, "agent_version": n.agent_version,
+                     "agent_outdated": is_outdated(n.agent_version),
                      "cpu_count": n.cpu_count, "ram_gb": n.ram_gb, "admin_state": n.admin_state,
-                     "notes": n.notes, "offline_since": iso(n.offline_since), "created_at": iso(n.created_at)})
+                     "notes": n.notes, "offline_since": iso(n.offline_since), "created_at": iso(n.created_at),
+                     "owner_email": n.owner.email if n.owner else None})
     return data
 
 
@@ -62,6 +73,8 @@ def booking_dict(b: Booking, *, owner_view: bool = True, with_user: bool = False
         "exit_code": b.exit_code, "end_reason": b.end_reason, "has_artifacts": b.has_artifacts,
         "log_size": b.log_size, "created_at": iso(b.created_at), "min_memory_mb": b.min_memory_mb,
         "model_filter": b.model_filter, "bundle_name": b.bundle_name,
+        "group_id": b.group_id, "attempt": b.attempt or 1, "retry_of": b.retry_of,
+        "retried_by": b.retried_by or None, "idle_release_at": iso(b.idle_release_at) if b.status == "running" else None,
     }
     if owner_view:
         data.update({"command": b.command, "image": b.image})

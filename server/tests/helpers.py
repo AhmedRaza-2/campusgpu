@@ -25,14 +25,16 @@ class FakeAgent:
     """Speaks the same protocol as the real agent, but only when the test tells it to."""
 
     def __init__(self, client: TestClient, ctx: Context, name: str = "lab-pc-1", gpus: int = 2,
-                 runner: str = "process", gpu_name: str = "RTX 3090", mem_gb: int = 24, label: str = "Lab A"):
+                 runner: str = "process", gpu_name: str = "RTX 3090", mem_gb: int = 24, label: str = "Lab A",
+                 code: str | None = None, gpu_source: str = "simulated"):
         self.client, self.ctx, self.name = client, ctx, name
         self.gpu_name, self.mem_gb = gpu_name, mem_gb
         self.gpu_count = gpus
+        self.util = 0                       # GPU utilization % reported for every GPU
         self.running: dict[str, dict] = {}
         r = client.post("/api/agent/register", json={
-            "code": make_code(ctx, label), "name": name, "hostname": name, "runner": runner,
-            "gpu_source": "simulated", "agent_version": "test"})
+            "code": code or make_code(ctx, label), "name": name, "hostname": name, "runner": runner,
+            "gpu_source": gpu_source, "agent_version": "test"})
         assert r.status_code == 200, r.text
         data = r.json()
         self.node_id, self.token = data["node_id"], data["node_token"]
@@ -45,7 +47,8 @@ class FakeAgent:
     def heartbeat(self, running: list[dict] | None = None, busy_gpus: tuple = ()) -> dict:
         if running is None:
             running = [{"booking_id": b, "state": s["state"], "port": s.get("port")} for b, s in self.running.items()]
-        body = {"gpus": [gpu_report(i, self.gpu_name, self.mem_gb, busy=i in busy_gpus) for i in range(self.gpu_count)],
+        body = {"gpus": [gpu_report(i, self.gpu_name, self.mem_gb, util=self.util, busy=i in busy_gpus)
+                         for i in range(self.gpu_count)],
                 "running": running, "agent_version": "test"}
         r = self.client.post("/api/agent/heartbeat", json=body, headers=self.headers)
         assert r.status_code == 200, r.text

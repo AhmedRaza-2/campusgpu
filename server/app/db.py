@@ -40,6 +40,37 @@ class UTCDateTime(TypeDecorator):
         return value.replace(tzinfo=timezone.utc)
 
 
+def upgrade_schema(engine: Engine) -> list[str]:
+    """Add columns that newer versions introduced to tables of an existing database.
+
+    create_all() creates missing tables but never alters existing ones. New columns are always
+    nullable (or have a constant default), so adding them keeps every old row valid.
+    """
+    from sqlalchemy import inspect
+    added = []
+    with engine.begin() as conn:
+        insp = inspect(conn)  # same connection: a second one would wait for the write lock we hold
+        for table in Base.metadata.sorted_tables:
+            if not insp.has_table(table.name):
+                continue
+            have = {c["name"] for c in insp.get_columns(table.name)}
+            for col in table.columns:
+                if col.name in have:
+                    continue
+                ddl = f'ALTER TABLE {table.name} ADD COLUMN {col.name} {col.type.compile(engine.dialect)}'
+                default = getattr(col.default, "arg", None)
+                if isinstance(default, (int, str)) and not isinstance(default, bool):
+                    ddl += f" DEFAULT {default!r}" if isinstance(default, str) else f" DEFAULT {default}"
+                elif isinstance(default, bool):
+                    ddl += f" DEFAULT {int(default)}"
+                conn.exec_driver_sql(ddl)
+                added.append(f"{table.name}.{col.name}")
+        for table in Base.metadata.sorted_tables:  # indexes on the new columns
+            for index in table.indexes:
+                index.create(conn, checkfirst=True)
+    return added
+
+
 def make_engine(url: str) -> Engine:
     if url.startswith("sqlite"):
         engine = create_engine(

@@ -116,6 +116,119 @@ Agent <-> server WebSocket tunnel, HTTP + WebSocket proxy at `/s/<booking>/`, Ju
 Scheduler simulator + benchmark (policies compared), load test, Windows installer (Scheduled Task), deployment docs (LAN / Cloudflare Tunnel / Google OAuth), PDC concepts write-up, demo script.
 **Done when:** a fresh teammate can follow the README and run the demo.
 
+### Phase 8 - Simple setup and remote testing  `[x]`
+Goal: no copying folders, no long commands, laptops on different networks.
+- `start-server.cmd` / `server/launch.py`: one double-click starts the server, opens a free Cloudflare
+  quick tunnel (public https address, no account) and prints the link.
+- Test sign-in for public tests: any email (`CGPU_UNI_EMAIL_RULES=*`), protected by a random **test key**
+  (`CGPU_DEV_LOGIN_KEY`, throttled after 8 wrong tries) so strangers cannot sign in as admin.
+- Web-based onboarding: Admin > Lab PCs > *Add a lab PC* gives a link (`/join/<code>.cmd`) or a
+  one-line PowerShell command (`/join/<code>.ps1`). The server serves the agent itself
+  (`/agent/package.zip`). The page shows live when the PC has joined and which GPUs it has.
+- Installer: checks the server first, lists the GPUs, installs Python with winget if missing,
+  optional PyTorch + JupyterLab, keeps a laptop awake on AC power, waits until the agent really
+  connected. Re-running with a new address only updates the address (`campusgpu_agent set-server`).
+- End users: *Need a GPU right now?* on the GPU pool page: one click, 1 GPU, JupyterLab.
+**Done when:** the whole flow works from a link alone. Rehearsed on one PC; guide: `docs/REMOTE_TEST.md`.
+
+### Phase 9 - Self-service sharing, fair use, parallel runs  `[x]`
+Goal: GPU owners and GPU users only ever use the website; the system manages the rest.
+
+**9a. Share a GPU from the website** (any university member; admins can restrict it)
+- *Share a GPU* page: "Add this computer" makes a setup link for the signed-in user; the PC joins as
+  **theirs** (`Node.owner_id`). The page shows live when it joined.
+- Owner can edit at any time: name, price per GPU-hour (capped by the admin), sharing on/paused,
+  **sharing hours** (e.g. only 18:00-08:00), remove the PC. Pausing or removing never breaks
+  running sessions badly: running sessions keep going (pause) or end with a refund (remove),
+  future reservations move to other PCs.
+- Sharing hours are enforced by the scheduler itself: outside the hours the PC's GPUs look booked,
+  so no booking can overlap them (same proof as "no double booking").
+- Owners **earn** a share of what users pay (default 70 %, setting), credited when a session ends,
+  on what was really paid (after refunds). No earnings when the PC dropped out mid-session.
+
+**9b. Fair use and race conditions**
+- **Booked but not used**: on real GPUs the agent reports utilization every 5 s. A running session
+  whose GPUs stay idle (< 5 %) gets a warning after 20 min and is released after 30 min
+  (settings), with the unused time refunded, so the GPU goes to the next person. A *"I'm still
+  using it"* button resets the timer.
+- **Double click / retried request**: each booking request carries a request id; the same id never
+  creates a second booking (checked under the write lock).
+- Already in place and kept: two users can never get the same GPU (serialised placement),
+  credits can never be spent twice (atomic ledger), queue fairness (aging), PC failure handling.
+
+**9c. Parallel and distributed runs for end users**
+- **Parallel runs (parameter sweep)**: one form, one line per variant (e.g. `--lr 0.1`). Each
+  variant becomes its own 1-GPU job that the scheduler places on any free GPU of any PC, so the
+  variants run at the same time across machines. Counts as one booking for the per-user limit;
+  all-or-nothing (if the credits do not cover every run, nothing is booked). One page shows the
+  progress, one download gets every result.
+- **Multi-GPU training**: with 2+ GPUs on one PC, "one process per GPU" launches the script with
+  `torchrun` (PyTorch DistributedDataParallel). Example scripts in `examples/`.
+**Done when:** tests cover ownership, earnings, sharing hours, idle release, request ids and sweeps.
+
+### Phase 10 - A permanent website, simpler sharing, data-parallel jobs  `[x]`
+Goal: nobody runs a server window. The site lives on a small free cloud server with a fixed
+`https://` address; people only share or use GPUs. (Decided 2026-11-13: free cloud server.)
+
+**10a. Hosting** `[x]`
+- `Dockerfile` (builds the web portal, runs the server) and `deploy/` with Docker Compose + Caddy
+  (automatic HTTPS from Let's Encrypt; WebSockets pass through).
+- `deploy/deploy.cmd user@server`: one command on the Windows laptop. It packs the project, copies
+  it over SSH (the repo stays private), and runs `deploy/setup-server.sh` on the server: installs
+  Docker, picks the address (your domain, or a free `<ip>.sslip.io` name), writes the secrets,
+  starts everything, prints the link and the invite key. Run it again to update; data is kept.
+- `docs/HOSTING.md`: step by step for Azure for Students (no credit card), any Ubuntu server works.
+
+**10b. Sign-in for a public site** `[x]`
+- `CGPU_PUBLIC_SITE=true`: accounts have a password. New accounts need the **invite key** once;
+  after that, email + password. Nobody can sign in as someone else's email, the role picker is
+  gone, admins come from `CGPU_ADMIN_EMAILS`. Failed tries are throttled. Google sign-in still
+  works when configured.
+
+**10c. Sharing that just works** `[x]`
+- Installer grants the job account the "log on as a batch job" right, checks that the background
+  task really started, explains why if not, and then keeps sharing in a normal window instead of
+  failing.
+- Agent connects over IPv4 (networks with broken IPv6 made it time out).
+- Every shared PC reports its agent version; the portal shows **Update available** with a one-line
+  update (`/agent/update.ps1`, no new setup link needed).
+
+**10d. Simpler front page** `[x]`
+- Signed-out page explains the two things you can do: use a GPU, or share yours.
+
+**10e. Split one job across GPUs (data parallelism over several PCs)** `[x]`
+- *Book* > "Split the work across N GPUs": N copies of the script run at the same time on any free
+  GPUs of any PCs; each gets `CAMPUSGPU_SHARD_INDEX` / `CAMPUSGPU_SHARD_COUNT` and processes its
+  slice (scatter). The download merges every part's `results.csv` / `result.json` into one file
+  (gather). Example: `examples/shard_work.py`. Measured speed-up goes in `docs/PDC_CONCEPTS.md`.
+**Done when:** the Docker image builds and serves the portal through Caddy locally, tests cover
+password sign-in, shards and update detection, and all earlier tests still pass.
+
+### Phase 11 - Fault-tolerant parallel jobs, measured speed-up  `[x]`
+
+**11a. Re-run lost parts** `[x]`
+- A part of a sweep or split job whose PC goes offline is booked again on another GPU with the same
+  slice (`parallel.retry_lost_parts`, at most `max_part_retries`, default 2). Program errors are not
+  retried. The group page and the download use only the newest attempt of each part.
+
+**11b. "PC went away" is not "program failed"** `[x]`
+- When the agent stops (window closed, shutdown) it reports its jobs as `lost` and says it is
+  `leaving`; the server marks the PC offline at once (graceful leave) and refunds or re-runs.
+
+**11c. Speed-up on the group page** `[x]`
+- Speed-up versus one GPU, efficiency, load imbalance, waiting and wasted time, on the page and
+  in `parallel_stats.json` in the download (`parallel.group_stats`).
+
+**11d. Easier split jobs** `[x]`
+- *Book* shows a copyable 4-line snippet that makes a script work on its own slice.
+
+**11e. Installer re-enrolls stale identities** `[x]`
+- If the saved identity belongs to another server or this server answers 401 on
+  `/api/agent/whoami`, setup enrolls the PC again (found when the site moved to Azure).
+
+**Done when:** a real agent can be stopped in the middle of a split job and the merged result
+still has every item exactly once; all earlier tests still pass.
+
 ## 6. Risks & how we handle them
 
 | Risk | Handling |
@@ -137,8 +250,24 @@ Scheduler simulator + benchmark (policies compared), load test, Windows installe
 
 All phases are built. Evidence:
 
-- 83 server tests (scheduler, bookings, credits, lifecycle, failures, admin) and 10 end-to-end tests
-  with a real server, real agents and real jobs, including JupyterLab through the tunnel.
+- Phase 11 (2026-11-15): 140 server tests and 13 end-to-end tests pass. The new end-to-end test
+  stops a real agent in the middle of its part; the part re-runs on another PC and all 8 items
+  appear exactly once in the merged download. That test found a bug that was then fixed: the
+  re-run was first placed back on the PC that was shutting down. The site runs on Azure (Central
+  India) at a fixed https address. Not yet run with the new code: a split job on two real GPU PCs.
+
+- Phase 10 (2026-11-14): 135 server tests and 12 end-to-end tests pass. The Docker image was built
+  and run locally behind Caddy over HTTPS. Through it, the test checked invite-only sign-up, that
+  nobody can claim another email, a real agent with its WebSocket tunnel, a 2-part split job with
+  merged results, and that the data survives an image update. The installer's batch-logon grant
+  was exercised once on a real Windows PC (it worked; the change was reverted). Not yet run: the
+  cloud server itself (needs the team's Azure account), and the installer's fallback on the GPU
+  laptop.
+
+- 122 server tests (scheduler, bookings, credits, lifecycle, failures, admin, setup links, test key,
+  sharing, earnings, sharing hours, idle release, request ids, parallel runs) and 11 end-to-end tests
+  with a real server, real agents and real jobs, including JupyterLab through the tunnel and a
+  3-run sweep over 2 PCs.
 - Scheduler benchmark: `docs/results/scheduler_benchmark.md`. Load test: `docs/results/load_test.md`.
 - How the PDC concepts map to code: `docs/PDC_CONCEPTS.md`. Deployment: `docs/DEPLOYMENT.md`.
 

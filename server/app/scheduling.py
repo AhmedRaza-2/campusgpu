@@ -7,6 +7,7 @@ Two kinds of requests share one placement engine (scheduler_core):
 """
 from __future__ import annotations
 
+import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -49,6 +50,39 @@ class BookingParams:
     node_id: Optional[int] = None
     env: dict = field(default_factory=dict)
     bundle_name: Optional[str] = None
+    client_request_id: Optional[str] = None  # the same id never books twice (double click, retry)
+    group_id: Optional[str] = None           # runs of one parallel-runs booking
+
+
+TORCHRUN = "python -m torch.distributed.run --standalone --nproc_per_node={n} "
+_PY_PREFIX = re.compile(r"^(python3?|py)\s+")
+
+
+def one_process_per_gpu(command: str, gpus: int) -> str:
+    """`python train.py ...` -> `python -m torch.distributed.run --standalone --nproc_per_node=N train.py ...`"""
+    cmd = command.strip()
+    if gpus < 2:
+        return cmd
+    if not _PY_PREFIX.match(cmd):
+        raise BookingError(400, "One process per GPU needs a command that starts with python (for example: python train.py)")
+    if "torch.distributed.run" in cmd or cmd.startswith("torchrun"):
+        return cmd
+    return _PY_PREFIX.sub(lambda m: TORCHRUN.format(n=gpus), cmd, count=1)
+
+
+def find_by_request_id(db: Session, user: User, request_id: Optional[str]) -> Optional[Booking]:
+    if not request_id:
+        return None
+    return db.scalar(select(Booking).where(Booking.user_id == user.id, Booking.client_request_id == request_id[:64]))
+
+
+def open_booking_count(db: Session, user: User) -> int:
+    """Open bookings of a user; all runs of one parallel-runs booking count as one."""
+    single = db.scalar(select(func.count()).select_from(Booking).where(
+        Booking.user_id == user.id, Booking.status.in_(OPEN), Booking.group_id.is_(None))) or 0
+    groups = db.scalar(select(func.count(func.distinct(Booking.group_id))).where(
+        Booking.user_id == user.id, Booking.status.in_(OPEN), Booking.group_id.is_not(None))) or 0
+    return single + groups
 
 
 def acquire_lock(db: Session) -> None:
@@ -58,6 +92,32 @@ def acquire_lock(db: Session) -> None:
 
 
 # ---- cluster view -----------------------------------------------------------
+DAY_MIN = 24 * 60
+
+
+def off_hours(start_min: Optional[int], end_min: Optional[int], now: datetime, days: int) -> list[tuple[datetime, datetime]]:
+    """Periods in which a PC is NOT shared, from yesterday to `days` ahead, for a daily window
+    [start, end) in minutes after midnight UTC (the window may wrap past midnight).
+
+    The scheduler sees these periods as already booked, so no booking can overlap them - the same
+    interval check that prevents double booking also enforces the owner's sharing hours.
+    """
+    if start_min is None or end_min is None or start_min % DAY_MIN == end_min % DAY_MIN:
+        return []
+    start_min, end_min = start_min % DAY_MIN, end_min % DAY_MIN
+    closed_len = timedelta(minutes=(start_min - end_min) % DAY_MIN)
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    out = []
+    for d in range(-1, days + 1):
+        begin = midnight + timedelta(days=d, minutes=end_min)
+        out.append((begin, begin + closed_len))
+    return out
+
+
+def shared_now(node: Node, now: datetime) -> bool:
+    return not any(s <= now < e for s, e in off_hours(node.share_start_min, node.share_end_min, now, 0))
+
+
 def build_view(db: Session, now: datetime, exclude: frozenset | set = frozenset()) -> list[NodeView]:
     busy: dict[int, list] = defaultdict(list)
     for b in db.scalars(select(Booking).where(Booking.status.in_(OCCUPYING))):
@@ -69,9 +129,11 @@ def build_view(db: Session, now: datetime, exclude: frozenset | set = frozenset(
         for g in b.gpus:
             busy[g.id].append((b.start_at, end))
     views = []
+    horizon = settings_store.get_int(db, "max_advance_days") + 1
     for n in db.scalars(select(Node).order_by(Node.id)):
-        gv = [GpuView(g.id, n.id, g.index, g.name, g.memory_mb, list(busy.get(g.id, [])), g.healthy, g.unmanaged_busy)
-              for g in n.gpus]
+        closed = off_hours(n.share_start_min, n.share_end_min, now, horizon)
+        gv = [GpuView(g.id, n.id, g.index, g.name, g.memory_mb, list(busy.get(g.id, [])) + closed, g.healthy,
+                      g.unmanaged_busy) for g in n.gpus]
         views.append(NodeView(n.id, n.name, gv, online=n.online, admin_active=n.admin_state == "active",
                               isolated=n.allow_external, rate=n.rate))
     return views
@@ -123,9 +185,10 @@ def validate(db: Session, user: User, p: BookingParams, now: datetime, *, check_
     if p.workload_type == "script" and not p.command.strip():
         raise BookingError(400, "Enter the command to run (for example: python train.py)")
     if check_open_limit:
-        open_count = db.scalar(select(func.count()).select_from(Booking)
-                               .where(Booking.user_id == user.id, Booking.status.in_(OPEN))) or 0
-        if open_count >= g("max_open_bookings_per_user"):
+        open_count = open_booking_count(db, user)
+        already_in_group = p.group_id is not None and db.scalar(
+            select(Booking.id).where(Booking.group_id == p.group_id).limit(1)) is not None
+        if not already_in_group and open_count >= g("max_open_bookings_per_user"):
             raise BookingError(429, f"You already have {open_count} open bookings (limit {g('max_open_bookings_per_user')})")
 
 
@@ -193,6 +256,11 @@ def create_booking(db: Session, settings: Settings, user: User, p: BookingParams
     now = clock.now()
     acquire_lock(db)
     db.refresh(user)
+    # Idempotency: checked under the write lock, so two copies of the same request (double click,
+    # browser retry) are serialised and the second one finds the first one's booking.
+    existing = find_by_request_id(db, user, p.client_request_id)
+    if existing is not None:
+        return existing
     validate(db, user, p, now)
     nodes = build_view(db, now)
     strategy = settings_store.get(db, "scheduler_strategy")
@@ -230,7 +298,8 @@ def _new_booking(user: User, p: BookingParams, status: str) -> Booking:
         min_memory_mb=p.min_memory_mb, model_filter=p.model, node_filter=p.node_id, duration_min=p.minutes,
         priority=ROLE_PRIORITY.get(user.role, 0), workload_type=p.workload_type, command=p.command.strip(),
         image=p.image.strip(), env=p.env or {}, bundle_name=p.bundle_name,
-        jupyter_token=new_token(16) if p.workload_type == "jupyter" else None, created_at=clock.now())
+        jupyter_token=new_token(16) if p.workload_type == "jupyter" else None, created_at=clock.now(),
+        client_request_id=(p.client_request_id or None) and p.client_request_id[:64], group_id=p.group_id)
 
 
 def _materialize(db: Session, user: User, p: BookingParams, pl, pct: int, nodes: list[NodeView]) -> Booking:

@@ -1,0 +1,8 @@
+# Shell scripts and container files must keep Unix line endings, even on a Windows checkout.
+*.sh text eol=lf
+Dockerfile text eol=lf
+deploy/Caddyfile text eol=lf
+deploy/*.yml text eol=lf
+# Windows scripts keep Windows line endings.
+*.ps1 text eol=crlf
+*.cmd text eol=crlf

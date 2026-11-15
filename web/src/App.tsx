@@ -6,9 +6,10 @@ import { credits, usePoll } from "./util";
 import Login from "./pages/Login";
 import Pool from "./pages/Pool";
 import Book from "./pages/Book";
-import { SessionDetail, Sessions } from "./pages/Sessions";
+import { RunGroupPage, SessionDetail, Sessions } from "./pages/Sessions";
 import { Pay, Wallet } from "./pages/Wallet";
 import Admin from "./pages/Admin";
+import Share from "./pages/Share";
 
 interface AuthState {
   me: Me;
@@ -57,6 +58,8 @@ export default function App() {
             <Route path="sessions" element={<Sessions />} />
             <Route path="sessions/:id" element={<SessionDetail />} />
             <Route path="credits" element={<Wallet />} />
+            <Route path="share" element={<Share />} />
+            <Route path="runs/:gid" element={<RunGroupPage />} />
             {me.role === "admin" && <Route path="admin" element={<Admin />} />}
             <Route path="*" element={<Navigate to="/" replace />} />
           </Route>
@@ -94,6 +97,7 @@ function Shell() {
             <NavLink to="/book">Book</NavLink>
             <NavLink to="/sessions">My sessions</NavLink>
             <NavLink to="/credits">Credits</NavLink>
+            <NavLink to="/share">Share a GPU</NavLink>
             {me.role === "admin" && <NavLink to="/admin">Admin</NavLink>}
           </nav>
           <div className="account">

@@ -3,6 +3,31 @@
 How each PDC concept appears in the system, where it lives in the code, and what we measured.
 Useful for the report and the viva.
 
+## At a glance: every concept, where it is, how it is tested
+
+| # | PDC concept | What the user sees | Code (file: function) | Proof (test) |
+|---|---|---|---|---|
+| 1 | Master and workers, pull model | GPU PCs behind any firewall or NAT just work | `server/app/controller.py`; `agent/campusgpu_agent/agent.py` | every e2e test |
+| 2 | Failure detection (heartbeat timeout) | A PC that dies shows *offline* within 20 s | `controller.update_liveness` | `test_silent_node_goes_offline_and_recovers` |
+| 3 | Graceful leave (membership) | Closing the agent marks the PC offline at once | `routes_agent.post_status` (`leaving`); `jobs.JobManager.shutdown` | `test_job_ended_by_its_pc_going_away_counts_as_lost_not_failed` |
+| 4 | Desired-state reconciliation | Jobs start, stop and heal after any lost message | `cluster.desired_state`; `jobs.JobManager.reconcile` | `test_network_partition_refunds_then_agent_cleans_up` |
+| 5 | Mutual exclusion, consistency | Never two people on one GPU | `scheduling.create_booking`; `scheduling.acquire_lock`; `db.make_engine` | `test_no_gpu_is_ever_double_booked`, `test_concurrent_requests_never_double_book` |
+| 6 | Idempotent requests | A double click books once; a lost part is re-run once | `scheduling.find_by_request_id`; `parallel.retry_lost_parts` (`retry:<id>`) | `test_same_request_id_books_only_once` |
+| 7 | Scheduling: queue, priority, aging, EASY backfilling | "Waiting, expected in 12 min"; small jobs fill gaps | `scheduler_core.plan_queue`; `scheduling.schedule_queue` | `tools/simulate.py`, `test_scheduler_core.py` |
+| 8 | Load balancing | Work is spread over PCs (or packed) | `scheduler_core.find_placement` (`least_loaded` / `pack`) | `test_parallel_runs_spread_over_gpus_of_several_pcs` |
+| 9 | Fault tolerance: lost PC | Refund; reservations move to a healthy PC | `controller.handle_unavailable_nodes`; `scheduling.migrate_reservations` | `test_node_failure_mid_job_fails_and_refunds`, `test_reservation_is_migrated_to_a_healthy_node` |
+| 10 | Re-execution of lost tasks (MapReduce style) | A part whose PC died re-runs elsewhere on the same slice | `parallel.retry_lost_parts`; `parallel.current_parts` | `test_part_lost_with_its_pc_is_rerun_elsewhere_on_the_same_slice`; e2e `test_part_lost_with_a_crashed_pc_is_rerun_and_counted_once` |
+| 11 | Reliable delivery, at-most-once execution | Results are never lost or doubled after a restart | `jobs.JobManager.finish` / `flush_outbox` (persisted outbox); `jobs.JobManager._load_state` | `test_agent_enforces_hard_deadline_without_server` |
+| 12 | Task parallelism (parameter sweep) | "Try several settings at once" | `routes_bookings._create_runs` | e2e `test_sweep_runs_in_parallel_on_two_lab_pcs` |
+| 13 | Data parallelism across PCs (scatter / gather) | "Split the work across several GPUs", one merged download | `routes_bookings._create_runs(split=True)`; `routes_bookings._gather` | e2e `test_split_job_gives_each_part_its_own_slice` |
+| 14 | Data parallelism inside one PC (all-reduce) | "Use all GPUs together" (PyTorch DDP) | `scheduling.one_process_per_gpu` | `test_one_process_per_gpu_uses_torchrun` |
+| 15 | Performance: speed-up, efficiency, load imbalance | "1.4x faster than one GPU, 70 % efficiency" | `parallel.group_stats`; `web/src/pages/Sessions.tsx`: `ParallelStats` | `test_part_lost_with_its_pc_is_rerun_elsewhere_on_the_same_slice` |
+| 16 | Multiplexed reverse tunnel | JupyterLab in the browser from a PC behind NAT | `server/app/tunnel.py`; `agent/campusgpu_agent/tunnel.py` | e2e `test_real_jupyterlab_session_runs_code_through_the_tunnel` |
+| 17 | Isolation, resource partitioning | A job sees only its own GPUs | `runners.py` (`CUDA_VISIBLE_DEVICES`, `docker --gpus`); `winjob.py` | e2e `test_two_gpu_job_sees_both_devices` |
+| 18 | Fairness, admission control, reclaiming idle resources | Open-booking limit; unused sessions are released | `scheduling.validate`; `controller.reclaim_idle` | `test_idle_session_is_warned_then_released_with_refund` |
+| 19 | Atomic transactions on shared money | Credits never spent twice; owner paid exactly once | `ledger.post`; `lifecycle.pay_owner` | `test_owner_earns_a_share_of_what_was_really_paid` |
+| 20 | Scalability, measured | 50 PCs / 151 GPUs on one small server | `tools/loadtest.py` | [results/load_test.md](results/load_test.md) |
+
 ## 1. Architecture: master and workers
 
 The server is the **master**: it owns the state (who has which GPU when) and decides. Each lab PC
@@ -86,6 +111,8 @@ longer (147 min instead of 114). Placement strategy hardly matters on a cluster 
 | Network partition | The server gives up on the job; when the network returns, the job is no longer in the desired state and the agent stops it | `tests_e2e/test_real_jobs.py::test_network_partition_refunds_then_agent_cleans_up` |
 | Server unreachable | Jobs keep running, but the agent kills each job at its end time on its own (hard deadline, using the server's clock offset) | `jobs.Job.launch_and_supervise`; `test_agent_enforces_hard_deadline_without_server` |
 | Agent crash | On Windows the agent sits in a Job Object with kill-on-close, so the OS kills its jobs too. On restart, recorded jobs are reported as lost and never started twice (*at-most-once*) | `winjob.py`, `jobs.JobManager._load_state` |
+| A part of a parallel job loses its PC | The part is re-run on another GPU with the same slice of the data (up to 2 times); the download uses only the newest attempt, so each slice counts once | `parallel.retry_lost_parts`; section 12 |
+| The agent is closed or the PC shuts down | The agent stops its jobs, reports them as *lost* (not as the user's program failing) and says goodbye, so the PC is offline at once | `jobs.Job.finalize`, `routes_agent.post_status`; section 12 |
 | Lost status messages | Final statuses wait in a persisted outbox until the server acknowledges them; log upload is idempotent (each chunk carries its byte offset) | `jobs.JobManager.finish/flush_outbox`, `routes_agent.post_logs` |
 | Job never starts or never stops | Start timeout (fail and refund), stop timeout (forced completion) | `controller.enforce_deadlines` |
 
@@ -121,9 +148,118 @@ Full output: [results/load_test.md](results/load_test.md).
 The bottleneck is the single SQLite writer (all writes are serialised for correctness). Two bugs
 found by this test were fixed: read-only requests no longer take the write lock, and the worker pool
 was enlarged after the load test exposed a thread-starvation deadlock. Beyond about 50 lab PCs,
-switch to PostgreSQL (row-level locking, several server processes).
+switch to PostgreSQL (`CGPU_DATABASE_URL`; the code takes an advisory lock there instead). That path
+exists in the code but has not been tested yet.
 
-## 10. Viva demo in five minutes
+What already scales without changes: agents only make outbound connections, so adding a PC costs
+one heartbeat every 5 s and no network setup. The scheduler is pure in-memory logic over the
+current bookings. A parallel job of N parts is N ordinary bookings, so it uses the same placement,
+queue and fairness rules as everything else.
+
+## 10. Parallel and distributed work for the end user
+
+Three ways a user gets parallelism without writing any cluster code:
+
+- **Task parallelism across machines (parallel runs).** On *Book*, "Try several settings in
+  parallel" takes one line of arguments per run. Each run becomes its own 1-GPU job and the
+  scheduler places them on whichever GPUs are free, on any lab PC, so the runs execute at the same
+  time on different machines. They are created in **one transaction**: either every run is booked
+  and paid, or none is. The runs count as one booking for the fairness limit. One page shows
+  progress, and one download gathers every result with a `summary.csv`. This is the
+  embarrassingly parallel pattern (parameter sweeps, cross-validation folds, seeds).
+  - Code: `routes_bookings._create_runs`, `scheduling.open_booking_count`
+  - Tests: `test_fair_use.py::test_parallel_runs_*`, and
+    `tests_e2e/test_parallel.py`, which runs 3 real processes on 2 agents and checks that they
+    overlapped in time.
+- **Data parallelism inside one machine (multi-GPU).** With 2 or more GPUs, "Use all GPUs
+  together" launches the script with `torchrun`, one process per GPU. PyTorch
+  DistributedDataParallel averages the gradients with an **all-reduce** after every step.
+  - Example: `examples/ddp_train.py`
+  - Code: `scheduling.one_process_per_gpu`
+  - Multi-GPU jobs still never span PCs, because the gradient exchange needs a fast interconnect.
+- **Data parallelism across machines (split the work).** On *Book*, "Split the work across several
+  GPUs" starts N copies of the same script at the same time, each on its own GPU, possibly on N
+  different computers.
+  - **Scatter:** copy *i* gets `CAMPUSGPU_SHARD_INDEX=i` and `CAMPUSGPU_SHARD_COUNT=N` and
+    processes only its slice, for example `items[i::N]`.
+  - **Gather:** "Download all results" merges every part's `results.csv` into
+    `combined_results.csv`, and every `result.json` into one row each of `results.csv`.
+  - It is the map/reduce shape (map on the GPUs, reduce in the download). Wall-clock time is about
+    1/N of one GPU doing everything, plus each part's start-up.
+  - The parts never talk to each other, so it works through outbound-only agents behind NAT and over
+    slow links. Gradient-synchronous training (all-reduce every step) would need direct, fast links
+    between the PCs.
+  - Example: `examples/shard_work.py`
+  - Code: `routes_bookings._create_runs(split=True)`, `routes_bookings._gather`. The agent passes
+    only these server-set names through (`runners.SERVER_ENV`). The server drops any `CAMPUSGPU_*`
+    name a user types, so nobody can fake their slice.
+  - Tests: `test_fair_use.py::test_split_*`, and
+    `tests_e2e/test_parallel.py::test_split_job_gives_each_part_its_own_slice`. That test runs 3
+    real processes on 2 agents and checks that every item was processed exactly once.
+  - Also verified through the Docker + Caddy deployment over HTTPS.
+
+## 11. Shared resources, fairness and race conditions
+
+| Problem | How it is handled | Code / test |
+|---|---|---|
+| Two people book the same GPU at the same moment | Placement runs in one serialised transaction that re-reads the state | `scheduling.create_booking`; `test_concurrent_requests_never_double_book` |
+| Double click or retried request | Each request carries an id; under the write lock the second copy finds the first booking (idempotency) | `scheduling.find_by_request_id`; `test_same_request_id_books_only_once` |
+| Credits spent twice | Balance changes are single atomic `UPDATE ... WHERE balance >= x` statements | `ledger.post` |
+| **Booked but not used** | The agent reports GPU utilization every 5 s. Below 5 % for 20 min the user is warned (deadline shown, "I'm still using it" resets it). After 30 min the session is released and the unused time refunded, so the GPU goes to the queue | `controller.reclaim_idle`; `test_idle_session_is_warned_then_released_with_refund` |
+| Owner wants the PC back at certain hours | Unshared hours are injected into the scheduler as **busy intervals**, so the same overlap check that prevents double booking also enforces them | `scheduling.off_hours`; `test_sharing_hours_are_enforced_by_the_scheduler` |
+| Owner pauses or removes a PC mid-session | Pause: running sessions continue, reservations migrate. Remove: sessions stop with a refund | `routes_share.edit_node`; `test_pause_*`, `test_stop_sharing_*` |
+| Paying the owner exactly once | The owner's share is posted in the same transaction that settles the user's refund, on the amount really paid; nothing when the PC dropped out | `lifecycle.pay_owner`; `test_owner_earns_*` |
+
+**A deadlock the parallel-runs test found.** The result-upload endpoint was `async` and touched
+the database on the event-loop thread. With two uploads at once, one waited for the write lock on
+the event loop, which froze the request that held the lock, so neither could finish. That is the
+classic "blocking call inside the event loop" deadlock. The database work now runs in the worker
+pool (`routes_agent.put_artifacts`). The test passed 5 times in a row after the fix and failed
+about 1 in 2 times before it.
+
+## 12. Fault-tolerant parallel jobs and measuring the speed-up
+
+**Re-execution of lost parts.** A sweep or split job is a group of independent parts. If a part's
+PC goes offline, or its agent is closed, the part did not fail because of the user's program. So
+the controller books the same part again (same command, same `CAMPUSGPU_SHARD_INDEX`) on any free
+GPU. This is how MapReduce handles a dead worker: re-run its map task somewhere else.
+
+- Only infrastructure failures are retried (`parallel.lost_to_infrastructure`). A part whose
+  program exits with an error is not, because deterministic code would fail again.
+- Each attempt is its own booking, linked with `retry_of` / `retried_by`. The group page and the
+  merged download use only the newest attempt of each part, so every slice is counted exactly once.
+- The re-run is idempotent (`client_request_id = retry:<old id>`), so two controller ticks can never
+  start two re-runs of the same attempt. At most `max_part_retries` (default 2, an admin setting).
+
+**Telling "the computer went away" from "the program crashed".** When the agent shuts down (the
+owner closes it, Windows shuts down), it stops its jobs and reports them with `lost: true`. The
+server records them as `node_lost` (refund rules of a lost PC, a re-run for parts) instead of
+`failed`. The same report carries `leaving: true`: a **graceful leave**. The server marks the PC
+offline in the same transaction instead of waiting 20 s for the heartbeat timeout. Before this, the
+end-to-end test caught the re-run being placed back on the PC that was shutting down, so the part
+had to run a third time. Crash detection by timeout still covers PCs that die without a goodbye.
+
+**Speed-up, efficiency, load imbalance.** The group page and `parallel_stats.json` in the download
+measure the real run (`parallel.group_stats`):
+
+| Metric | Formula | Meaning |
+|---|---|---|
+| speed-up | sum of the parts' run times / (first start to last finish) | how many times faster than one GPU doing every part in turn |
+| efficiency | speed-up / number of parts | 1.0 is perfect; lower means waiting, start-up cost and stragglers |
+| imbalance | longest part / average part | 1.0 means even slices; above that, the slowest part sets the finish time |
+| wasted | GPU time of attempts lost with their PC | the price of a failure |
+
+Example from the screenshot run: 2 parts; one PC was stopped after 4 s, so its part started over on
+a third PC: 1.4x speed-up, 70 % efficiency, 4 s of wasted GPU time.
+
+- Tests: `test_fair_use.py::test_part_lost_with_its_pc_is_rerun_elsewhere_on_the_same_slice`,
+  `test_job_ended_by_its_pc_going_away_counts_as_lost_not_failed`,
+  `test_part_whose_program_failed_is_not_rerun`, and the real-process test
+  `tests_e2e/test_parallel.py::test_part_lost_with_a_crashed_pc_is_rerun_and_counted_once`. It stops
+  one real agent in the middle of its part and checks that all 8 items appear exactly once in the
+  merged result.
+
+## 13. Viva demo in five minutes
 
 1. `python scripts/demo.py --fresh --seed`, then open http://localhost:8000 as `admin@uni.edu`. The
    GPU pool shows three lab PCs with live load, and the LED strip in the header shows every GPU.
@@ -133,3 +269,5 @@ switch to PostgreSQL (row-level locking, several server processes).
    *Lab PC went offline* with a refund, then reservations moved.
 5. `python scripts/labpc.py start cs-lab1-pc02`: back online.
 6. Show `tools/simulate.py` output: backfilling versus strict FIFO.
+7. Split a job into 2 parts on two PCs and close one agent mid-run. The part re-runs on another PC,
+   the download still has every item once, and the group page shows the speed-up and the wasted time.

@@ -46,8 +46,10 @@ class NvidiaSmiProbe:
 
     def read(self) -> list[dict]:
         try:
+            # no console window: the agent may run in the PC owner's session (pythonw), every few seconds
             out = subprocess.run([self.exe, f"--query-gpu={QUERY}", "--format=csv,noheader,nounits"],
-                                 capture_output=True, text=True, timeout=15, check=True).stdout
+                                 capture_output=True, text=True, timeout=15, check=True,
+                                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
         except (OSError, subprocess.SubprocessError):
             return []
         return parse_nvidia_smi(out)

@@ -11,7 +11,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from . import clock, cluster, files, lifecycle
+from . import clock, cluster, events, files, lifecycle
 from .clock import iso
 from .deps import DB, AgentNode, Ctx
 from .models import LIVE, Booking
@@ -27,6 +27,12 @@ def register(body: cluster.RegisterIn, db: DB, ctx: Ctx):
         raise HTTPException(400, str(exc))
     return {"node_id": node.id, "name": node.name, "node_token": token,
             "heartbeat_interval": ctx.settings.heartbeat_interval}
+
+
+@router.get("/whoami")
+def whoami(node: AgentNode):
+    """Lets the installer ask 'does this server still know my token?' (401 if not)."""
+    return {"node_id": node.id, "name": node.name}
 
 
 @router.post("/heartbeat")
@@ -51,16 +57,24 @@ class StatusIn(BaseModel):
     exit_code: Optional[int] = None
     message: str = ""
     port: Optional[int] = None
+    lost: bool = False               # the agent/PC ended it (shutdown, restart), not the user's program
+    leaving: bool = False            # the agent is shutting down: this PC is going offline right now
 
 
 @router.post("/bookings/{booking_id}/status")
 def post_status(booking_id: str, body: StatusIn, node: AgentNode, db: DB):
     b = _own(db, node, booking_id)
     now = clock.now()
+    if body.leaving and node.online:
+        # Graceful leave: the agent says goodbye, so we know at once instead of waiting for the
+        # heartbeat timeout. In the same transaction, so no re-run can be placed back on this PC.
+        node.online, node.offline_since = False, now
+        events.record(db, "node", f"Node '{node.name}' is going offline (its agent was stopped)", level="warn",
+                      node_id=node.id)
     if body.state == "running":
         lifecycle.agent_running(db, b, now, body.port)
     elif body.state == "finished":
-        lifecycle.agent_finished(db, b, now, body.exit_code, body.message)
+        lifecycle.agent_finished(db, b, now, body.exit_code, body.message, lost=body.lost)
     elif body.state == "failed_to_start":
         lifecycle.agent_failed_to_start(db, b, now, body.message or "unknown error")
     else:
@@ -105,8 +119,16 @@ def get_bundle(booking_id: str, node: AgentNode, db: DB, ctx: Ctx):
 
 @router.put("/bookings/{booking_id}/artifacts")
 async def put_artifacts(booking_id: str, request: Request, node: AgentNode, db: DB, ctx: Ctx):
-    _own(db, node, booking_id)
-    db.commit()  # release the database before the (possibly long) upload
+    # Database work must never run on the event loop: waiting there for the write lock would freeze
+    # the whole server, including the request that holds the lock (a deadlock under concurrent uploads).
+    def check() -> None:
+        _own(db, node, booking_id)
+        db.commit()  # release the database before the (possibly long) upload
+
+    def mark() -> None:
+        db.get(Booking, booking_id).has_artifacts = True
+
+    await run_in_threadpool(check)
     limit = ctx.settings.max_artifact_mb * 1024 * 1024
     dest = files.artifact_path(ctx.settings, booking_id)
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -122,6 +144,5 @@ async def put_artifacts(booking_id: str, request: Request, node: AgentNode, db: 
         os.replace(tmp, dest)
     finally:
         tmp.unlink(missing_ok=True)
-    b = db.get(Booking, booking_id)
-    b.has_artifacts = True
+    await run_in_threadpool(mark)
     return {"ok": True, "size": size}

@@ -59,18 +59,21 @@ def register_node(db: Session, body: RegisterIn, now: datetime) -> tuple[Node, s
     code = db.get(EnrollmentCode, body.code.strip().upper())
     if code is None or code.used_at is not None or code.expires_at < now:
         raise ValueError("Invalid, used or expired enrollment code")
-    base = (body.name or body.hostname or code.label or "node").strip()[:80] or "node"
+    if code.owner_id is not None:  # a member's own computer: the name they typed on 'Share a GPU'
+        base = (code.label or body.name or body.hostname or "node").strip()[:80] or "node"
+    else:
+        base = (body.name or body.hostname or code.label or "node").strip()[:80] or "node"
     name, n = base, 1
     while db.scalar(select(Node.id).where(Node.name == name)) is not None:
         n += 1
         name = f"{base}-{n}"
     token = new_token()
     node = Node(
-        name=name, lab=body.lab or code.label, hostname=body.hostname, os=body.os or platform.system(),
+        name=name, lab="" if code.owner_id is not None else (body.lab or code.label), hostname=body.hostname, os=body.os or platform.system(),
         agent_version=body.agent_version, runner=body.runner if body.runner in ("process", "docker") else "process",
         gpu_source=body.gpu_source, cpu_count=body.cpu_count, ram_gb=body.ram_gb,
         token_hash=hash_token(token), online=False, rate=settings_store.get_int(db, "default_node_rate"),
-        allow_external=(body.runner == "docker"), created_at=now,
+        allow_external=(body.runner == "docker"), created_at=now, owner_id=code.owner_id,
     )
     db.add(node)
     db.flush()
@@ -118,6 +121,7 @@ def process_heartbeat(db: Session, node: Node, body: HeartbeatIn, now: datetime)
             g.healthy = False
             events.record(db, "node", f"Node '{node.name}': GPU {idx} stopped reporting", level="warn", node_id=node.id)
 
+    busy_index = {g.index for g in node.gpus if g.util >= settings_store.get_int(db, "idle_util_pct")}
     for rep in body.running:
         b = db.get(Booking, rep.booking_id)
         if b is None or b.node_id != node.id or b.status not in LIVE:
@@ -125,9 +129,12 @@ def process_heartbeat(db: Session, node: Node, body: HeartbeatIn, now: datetime)
         b.last_agent_report_at = now
         if rep.port:
             b.port = rep.port
+        if any(g.index in busy_index for g in b.gpus):
+            b.last_active_at = now  # the session really uses its GPU (idle-release timer restarts)
         if b.status == "starting" and rep.state == "running":
             b.status = "running"
             b.started_at = b.started_at or now
+            b.last_active_at = b.last_active_at or now
             events.record(db, "job", f"'{b.title or b.id}' is running on {node.name}", node_id=node.id,
                           booking_id=b.id, user_id=b.user_id)
 
@@ -148,10 +155,11 @@ def desired_state(db: Session, node: Node) -> list[dict]:
     return out
 
 
-def enrollment_code(db: Session, label: str, created_by: Optional[int], now: datetime, hours: int = 24) -> EnrollmentCode:
+def enrollment_code(db: Session, label: str, created_by: Optional[int], now: datetime, hours: int = 24,
+                    owner_id: Optional[int] = None) -> EnrollmentCode:
     from .security import new_code
     code = EnrollmentCode(code=new_code(), label=label[:100], created_by=created_by, created_at=now,
-                          expires_at=now + timedelta(hours=hours))
+                          expires_at=now + timedelta(hours=hours), owner_id=owner_id)
     db.add(code)
     db.flush()
     return code

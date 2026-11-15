@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Link, useParams } from "react-router-dom";
-import { api, Booking, errorText, LogChunk } from "../api";
+import { api, Booking, errorText, GroupStats, LogChunk, RunGroup } from "../api";
 import { useAuth } from "../App";
 import { Empty, Notice, StatusChip } from "../components";
 import { OPEN_STATUSES, credits, cx, fmtDuration, fmtIn, fmtTime, fmtWhen, shortGpuName, usePoll } from "../util";
@@ -111,6 +111,118 @@ function useLogs(id: string) {
   return { text, done };
 }
 
+/** All runs of one parallel-runs booking: where each one runs, how far it is, all results in one download. */
+export function RunGroupPage() {
+  const { gid = "" } = useParams();
+  const { refresh } = useAuth();
+  const group = usePoll(() => api.get<RunGroup>(`/api/bookings/groups/${gid}`), 3000, [gid]);
+  const [error, setError] = useState<string | null>(null);
+  const [working, setWorking] = useState(false);
+  const g = group.data;
+  if (!g) return group.error ? <Notice kind="error">{group.error}</Notice> : <p className="muted">Loading the runs</p>;
+
+  const count = (pred: (s: string) => boolean) => g.runs.filter((r) => pred(r.status)).length;
+  const finished = count((s) => !OPEN_STATUSES.includes(s as Booking["status"]));
+  const running = count((s) => s === "running" || s === "starting");
+  const anyOpen = finished < g.runs.length;
+  const pcs = new Set(g.runs.filter((r) => r.node).map((r) => r.node!.name));
+  const split = g.kind === "split";
+
+  const stopAll = async () => {
+    if (!window.confirm("Stop every run that has not finished? Unused time is refunded.")) return;
+    setWorking(true);
+    setError(null);
+    try {
+      await api.post(`/api/bookings/groups/${gid}/release`);
+      await group.reload();
+      await refresh();
+    } catch (e) {
+      setError(errorText(e));
+    } finally {
+      setWorking(false);
+    }
+  };
+
+  return (
+    <div className="page">
+      <p className="crumbs"><Link to="/sessions">My sessions</Link></p>
+      <div className="page__head">
+        <div>
+          <h1 className="page__title">{g.title}</h1>
+          <p className="page__lead">
+            {split ? `Split into ${g.runs.length} parts` : `${g.runs.length} runs in parallel`}: {finished} finished, {running} running
+            {pcs.size > 0 && ` on ${pcs.size} computer${pcs.size === 1 ? "" : "s"}`}.
+          </p>
+        </div>
+        <div className="actions">
+          {finished > 0 && <a className="btn" href={`/api/bookings/groups/${gid}/artifacts`}>Download all results</a>}
+          {anyOpen && <button className="btn btn--danger" disabled={working} onClick={stopAll}>{split ? "Stop all parts" : "Stop all runs"}</button>}
+        </div>
+      </div>
+      {error && <Notice kind="error">{error}</Notice>}
+      <div className="progress" role="progressbar" aria-valuemin={0} aria-valuemax={g.runs.length} aria-valuenow={finished}>
+        <span style={{ width: `${(100 * finished) / g.runs.length}%` }} />
+      </div>
+      <ParallelStats stats={g.stats} split={split} />
+      <div className="tablewrap">
+        <table className="table">
+          <thead>
+            <tr><th>{split ? "Part" : "Run"}</th>{!split && <th>Arguments</th>}<th>Status</th><th>Runs on</th><th>Exit code</th></tr>
+          </thead>
+          <tbody>
+            {g.runs.map((r, i) => (
+              <tr key={r.id}>
+                <td>
+                  <Link to={`/sessions/${r.id}`}>{split ? `Part ${(r.part || i + 1)} (slice ${(r.part || i + 1) - 1})` : `Run ${r.part || i + 1}`}</Link>
+                  {r.attempt > 1 && <span className="table__sub">Re-run {r.attempt - 1}x after a computer went offline</span>}
+                </td>
+                {!split && <td><code>{r.args}</code></td>}
+                <td><StatusChip status={r.status} /></td>
+                <td>{r.node ? `${r.node.name}${r.gpus.length ? `, GPU ${r.gpus.map((x) => x.index).join(", ")}` : ""}` : r.eta_at ? `Waiting, expected ${fmtIn(r.eta_at)}` : "Waiting for a GPU"}</td>
+                <td>{r.exit_code ?? ""}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <p className="small muted">
+        {split
+          ? "Each part runs the same script on its own slice of the data, on its own GPU, at the same time. The download merges every part's results.csv into combined_results.csv."
+          : "Each run gets its own GPU on whichever computer is free, so they run at the same time. The download has every run's results, a summary.csv, and results.csv with every run's result.json side by side."}
+        {" "}If a computer goes offline in the middle, its {split ? "part" : "run"} starts again on another GPU automatically.
+      </p>
+    </div>
+  );
+}
+
+function fmtSecs(s: number): string {
+  return s < 60 ? `${Math.round(s)} s` : fmtDuration(s / 60);
+}
+
+/** Speed-up versus one GPU doing every part in turn, and why it is not perfect. */
+function ParallelStats({ stats, split }: { stats: GroupStats; split: boolean }) {
+  if (stats.speedup === null) return null;
+  const noun = split ? "parts" : "runs";
+  return (
+    <section className="pstats" aria-label="How the parallel run went">
+      <div className="pstats__main">
+        <span className="pstats__big">{stats.speedup.toFixed(1)}x</span>
+        <span>
+          faster than one GPU{stats.done ? "" : " so far"}: {fmtSecs(stats.wall_s)} instead of about {fmtSecs(stats.busy_s)}
+        </span>
+      </div>
+      <dl className="pstats__facts">
+        <div><dt>Efficiency</dt><dd>{Math.round((stats.efficiency ?? 0) * 100)}% of the ideal {stats.parts}x</dd></div>
+        {stats.imbalance !== null && (
+          <div><dt>Slowest part</dt><dd>{stats.imbalance <= 1.1 ? `even (${stats.imbalance}x the average)` : `${stats.imbalance}x the average ${noun.slice(0, -1)}`}</dd></div>
+        )}
+        <div><dt>Waited for GPUs</dt><dd>{fmtSecs(stats.wait_s)}</dd></div>
+        {stats.retries > 0 && <div><dt>Re-runs</dt><dd>{stats.retries} ({fmtSecs(stats.wasted_s)} of GPU time lost with offline computers)</dd></div>}
+      </dl>
+    </section>
+  );
+}
+
 export function SessionDetail() {
   const { id = "" } = useParams();
   const { refresh } = useAuth();
@@ -148,6 +260,19 @@ export function SessionDetail() {
     }
   };
 
+  const keepAlive = async () => {
+    setWorking(true);
+    setActionError(null);
+    try {
+      await api.post(`/api/bookings/${id}/keepalive`);
+      await booking.reload();
+    } catch (e) {
+      setActionError(errorText(e));
+    } finally {
+      setWorking(false);
+    }
+  };
+
   const minutesLeft = b.end_at ? Math.max(0, (new Date(b.end_at).getTime() - Date.now()) / 60000) : 0;
 
   return (
@@ -172,6 +297,16 @@ export function SessionDetail() {
         </div>
       </div>
       {actionError && <Notice kind="error">{actionError}</Notice>}
+      {b.group_id && (
+        <p className="small">This is one of several parallel runs. <Link to={`/runs/${b.group_id}`}>See all runs</Link></p>
+      )}
+      {b.status === "running" && b.idle_release_at && (
+        <Notice kind="warn">
+          Your GPU has not been used for a while. The session will be released at {fmtTime(b.idle_release_at)} so others can use
+          the GPU, and the unused time will be refunded.{" "}
+          <button type="button" className="linkbtn" disabled={working} onClick={keepAlive}>I'm still using it</button>
+        </Notice>
+      )}
       {b.workload_type === "jupyter" && (b.status === "starting" || (b.status === "running" && !b.session_url)) && (
         <Notice>JupyterLab is starting on the lab PC. The button appears in a few seconds.</Notice>
       )}

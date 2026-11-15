@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import os
 from pathlib import Path
 from typing import Optional
 
@@ -20,16 +21,27 @@ def _check(r: httpx.Response) -> httpx.Response:
     return r
 
 
+def use_ipv6() -> bool:
+    return os.environ.get("CAMPUSGPU_IPV6", "") not in ("", "0")
+
+
+def transport(verify: bool = True) -> httpx.HTTPTransport:
+    """Connect over IPv4 only. Many networks advertise IPv6 but do not route it; Python then waits for
+    the 21 second Windows connect timeout on IPv6 before it tries IPv4, and the agent times out first.
+    Set CAMPUSGPU_IPV6=1 for the rare IPv6-only network."""
+    return httpx.HTTPTransport(verify=verify, retries=2, local_address=None if use_ipv6() else "0.0.0.0")
+
+
 def register(server: str, payload: dict, verify: bool = True) -> dict:
-    with httpx.Client(base_url=server.rstrip("/"), timeout=20, verify=verify) as c:
+    with httpx.Client(base_url=server.rstrip("/"), timeout=30, transport=transport(verify)) as c:
         return _check(c.post("/api/agent/register", json=payload)).json()
 
 
 class ServerClient:
     def __init__(self, server: str, token: str, verify: bool = True) -> None:
         self.server = server.rstrip("/")
-        self.http = httpx.Client(base_url=self.server, timeout=httpx.Timeout(20, connect=10), verify=verify,
-                                 headers={"Authorization": f"Bearer {token}"})
+        self.http = httpx.Client(base_url=self.server, timeout=httpx.Timeout(20, connect=10),
+                                 transport=transport(verify), headers={"Authorization": f"Bearer {token}"})
         self.token = token
 
     def close(self) -> None:
