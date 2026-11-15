@@ -57,3 +57,27 @@ def read_state_token(token: str, secret: str) -> Optional[dict]:
         return data
     except Exception:
         return None
+
+
+# ---- passwords (public site sign-in) ---------------------------------------------------------
+# scrypt from the standard library: memory-hard, so guessing offline is expensive.
+_SCRYPT = {"n": 2 ** 14, "r": 8, "p": 1, "dklen": 32}
+GOOGLE_ONLY = "!google"
+MIN_PASSWORD = 8
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.scrypt(password.encode(), salt=salt, **_SCRYPT)
+    return f"scrypt${salt.hex()}${digest.hex()}"
+
+
+def check_password(password: str, stored: Optional[str]) -> bool:
+    if not stored or not stored.startswith("scrypt$"):
+        return False
+    try:
+        _, salt, digest = stored.split("$")
+        given = hashlib.scrypt(password.encode(), salt=bytes.fromhex(salt), **_SCRYPT)
+    except ValueError:
+        return False
+    return secrets.compare_digest(given.hex(), digest)

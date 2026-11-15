@@ -1,8 +1,8 @@
 import { FormEvent, useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { api, Booking, errorText, Me, NodeInfo } from "../api";
+import { api, Booking, CodeInfo, errorText, Me, NodeInfo } from "../api";
 import { useAuth } from "../App";
-import { CopyButton, Empty, Notice, StatusChip, UtilChart } from "../components";
+import { CopyButton, Empty, Notice, SetupLinkPanel, StatusChip, UtilChart } from "../components";
 import { cx, fmtAgo, fmtTime, fmtWhen, shortGpuName, usePoll } from "../util";
 
 interface AdminOverview {
@@ -17,7 +17,6 @@ interface AdminOverview {
 }
 
 interface EventRow { id: number; ts: string; level: string; kind: string; message: string }
-interface CodeInfo { code: string; label: string; expires_at: string; register_command?: string; installer_command?: string; server?: string }
 interface SettingsInfo { values: Record<string, string>; meta: Record<string, { default: string; label: string; kind: string; help: string }> }
 
 const TABS = [
@@ -124,6 +123,8 @@ function NodesTab() {
   const nodes = usePoll(() => api.get<NodeInfo[]>("/api/admin/nodes"), 5000);
   const codes = usePoll(() => api.get<CodeInfo[]>("/api/admin/enrollment-codes"), 15000);
   const [label, setLabel] = useState("");
+  const [installMl, setInstallMl] = useState(true);
+  const [noAdmin, setNoAdmin] = useState(false);
   const [made, setMade] = useState<CodeInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -131,7 +132,7 @@ function NodesTab() {
     e.preventDefault();
     setError(null);
     try {
-      setMade(await api.post<CodeInfo>("/api/admin/enrollment-codes", { label }));
+      setMade(await api.post<CodeInfo>("/api/admin/enrollment-codes", { label, install_ml: installMl, no_admin: noAdmin }));
       codes.reload();
     } catch (err) {
       setError(errorText(err));
@@ -152,22 +153,31 @@ function NodesTab() {
     <>
       <section className="section enroll">
         <h2 className="section__title">Add a lab PC</h2>
-        <p className="small">Create a one-time code, then run the installer on the lab PC (as administrator). The code works for 24 hours.</p>
+        <p className="small">Make a setup link, then open it on the PC that has the GPU. Nothing needs to be copied by hand, and the lab PC can be on any network.</p>
         <form className="row row--end" onSubmit={createCode}>
           <label className="field">
             <span className="field__label">Lab or room</span>
             <input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="For example: CS Lab 2" />
           </label>
-          <button className="btn btn--primary">Create code</button>
+          <label className="check">
+            <input type="checkbox" checked={installMl} onChange={(e) => setInstallMl(e.target.checked)} />
+            <span>Also install PyTorch and JupyterLab (about 3 GB)</span>
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={noAdmin} onChange={(e) => setNoAdmin(e.target.checked)} />
+            <span>No administrator rights on that PC</span>
+          </label>
+          <button className="btn btn--primary">Create setup link</button>
         </form>
         {made && (
-          <div className="enroll__made">
-            <p>Code <strong className="code">{made.code}</strong> for {made.label || "a lab PC"}, valid until {fmtWhen(made.expires_at)}.</p>
-            <p className="small">On the lab PC, in PowerShell as administrator, from the <code>agent</code> folder:</p>
-            <div className="cmdline"><code>{made.installer_command}</code><CopyButton text={made.installer_command ?? ""} /></div>
-            <p className="small">Or by hand, for testing:</p>
-            <div className="cmdline"><code>{made.register_command}</code><CopyButton text={made.register_command ?? ""} /></div>
-          </div>
+          <>
+            <SetupLinkPanel made={made} statusUrl={`/api/admin/enrollment-codes/${made.code}`} />
+            <details>
+              <summary className="small">Install by hand from a copy of the agent folder</summary>
+              <p className="small">Code <strong className="code">{made.code}</strong>. In PowerShell as administrator, from the <code>agent</code> folder:</p>
+              <div className="cmdline"><code>{made.installer_command}</code><CopyButton text={made.installer_command} /></div>
+            </details>
+          </>
         )}
         {codes.data && codes.data.length > 0 && (
           <p className="small muted">Unused codes: {codes.data.map((c) => `${c.code}${c.label ? ` (${c.label})` : ""}`).join(", ")}</p>
@@ -188,6 +198,7 @@ function NodesTab() {
                   <td>
                     <span className={cx("led", n.status === "online" ? "led--free" : n.status === "maintenance" ? "led--busy" : "led--off")} aria-hidden="true" /> {n.name}
                     <span className="table__sub">{n.lab || "No lab set"}, {n.hostname}</span>
+                    {n.owner_email && <span className="table__sub">Shared by {n.owner_email}</span>}
                   </td>
                   <td>{n.gpus.length ? n.gpus.map((g) => `${shortGpuName(g.name)} (${g.state})`).join(", ") : "None reported"}</td>
                   <td>{n.status === "online" ? "Online" : `Offline, last seen ${fmtAgo(n.last_seen)}`}</td>
@@ -214,7 +225,7 @@ function NodesTab() {
                       Allowed
                     </label>
                   </td>
-                  <td>{n.agent_version || "?"}<span className="table__sub">{n.runner === "docker" ? "Docker" : "Native"}{n.gpu_source === "simulated" ? ", simulated GPUs" : ""}{n.tunnel ? ", tunnel up" : ""}</span></td>
+                  <td>{(n.agent_version || "?").split("+")[0]}{n.agent_outdated && <> <span className="chip chip--warn" title="Older agent code than this server hands out. Open Share a GPU or run the update on that PC.">Update available</span></>}<span className="table__sub">{n.runner === "docker" ? "Docker" : "Native"}{n.gpu_source === "simulated" ? ", simulated GPUs" : ""}{n.tunnel ? ", tunnel up" : ""}</span></td>
                 </tr>
               ))}
             </tbody>
@@ -310,7 +321,15 @@ function PeopleTab() {
                     <input className="input--small" type="number" min={0} defaultValue={u.credit_limit} aria-label={`Credit line of ${u.email}`}
                       onBlur={(e) => Number(e.target.value) !== u.credit_limit && patch(u, { credit_limit: Number(e.target.value) })} />
                   </td>
-                  <td className="num"><button className="btn btn--ghost btn--small" onClick={() => adjust(u)}>Adjust credits</button></td>
+                  <td className="num">
+                    <button className="btn btn--ghost btn--small" onClick={() => adjust(u)}>Adjust credits</button>
+                    {u.sign_in === "password" && (
+                      <button className="btn btn--ghost btn--small"
+                        onClick={() => window.confirm(`Reset the password of ${u.email}? They choose a new one with the invite key.`) && patch(u, { reset_password: true })}>
+                        Reset password
+                      </button>
+                    )}
+                  </td>
                 </tr>
               ))}
             </tbody>

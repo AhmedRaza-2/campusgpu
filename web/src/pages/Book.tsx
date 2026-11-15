@@ -2,8 +2,15 @@ import { FormEvent, useEffect, useMemo, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { api, ApiError, Booking, errorText, Quote, TimelineData } from "../api";
 import { useAuth, useCluster } from "../App";
-import { Notice, Timeline } from "../components";
-import { credits, cx, fmtDuration, fmtIn, fmtWhen, localDateValue, shortGpuName, usePoll } from "../util";
+
+/** What a script needs to work on its own slice when the job is split across GPUs. */
+const SHARD_SNIPPET = `import os
+part = int(os.environ.get("CAMPUSGPU_SHARD_INDEX", 0))   # 0, 1, 2, ...
+parts = int(os.environ.get("CAMPUSGPU_SHARD_COUNT", 1))
+my_items = items[part::parts]   # every part gets a different slice
+`;
+import { CopyButton, Notice, Timeline } from "../components";
+import { credits, cx, fmtDuration, fmtIn, fmtWhen, localDateValue, newRequestId, shortGpuName, usePoll } from "../util";
 
 const DURATIONS = [15, 30, 45, 60, 90, 120, 180, 240, 360, 480, 720];
 const MEMORY = [0, 8, 12, 16, 24, 40, 80];
@@ -55,6 +62,15 @@ export default function Book() {
   const [busy, setBusy] = useState(false);
   const [beat, setBeat] = useState(0);
   const [tried, setTried] = useState(false);
+  const [requestId] = useState(newRequestId);
+  const [perGpu, setPerGpu] = useState(true);
+  // How the script runs: once, once per line of settings (sweep), or split into parts (data parallel).
+  const [spread, setSpread] = useState<"one" | "sweep" | "split">("one");
+  const [variants, setVariants] = useState("--lr 0.1\n--lr 0.01\n--lr 0.001");
+  const [parts, setParts] = useState(3);
+  const runLines = spread === "sweep" && kind === "script" ? variants.split("\n").map((l) => l.trim()).filter(Boolean) : [];
+  const splitParts = spread === "split" && kind === "script" ? parts : 0;
+  const runs = Math.max(1, runLines.length, splitParts);
 
   const timeline = usePoll(() => api.get<TimelineData>("/api/cluster/timeline?hours=24&back=1"), 15000);
 
@@ -144,10 +160,14 @@ export default function Book() {
     fd.set("model", model);
     if (nodeId) fd.set("node_id", nodeId);
     if (kind === "script" && file) fd.set("bundle", file);
+    fd.set("request_id", requestId);
+    if (kind === "script" && gpus > 1 && perGpu) fd.set("one_process_per_gpu", "true");
+    if (runLines.length > 0) fd.set("variants", runLines.join("\n"));
+    if (splitParts > 0) fd.set("shards", String(splitParts));
     try {
       const b = await api.post<Booking>("/api/bookings", fd);
       await refresh();
-      navigate(`/sessions/${b.id}`);
+      navigate(b.group_id ? `/runs/${b.group_id}` : `/sessions/${b.id}`);
     } catch (err) {
       setSubmitError(errorText(err));
       if (err instanceof ApiError && err.data && typeof err.data === "object" && "suggestion" in err.data) {
@@ -168,9 +188,12 @@ export default function Book() {
     setSubmitError(null);
   };
 
-  const after = quote?.ok ? me.balance - quote.price : me.balance;
-  const ghost = quote?.ok && quote.start_at && quote.end_at && quote.gpu_ids ? { start: quote.start_at, end: quote.end_at, gpuIds: quote.gpu_ids } : null;
-  const action = !quote?.ok ? "Book" : when === "reserve" ? `Reserve for ${credits(quote.price)}` : quote.queued ? "Join the queue" : `Start now for ${credits(quote.price)}`;
+  const total = quote?.ok ? quote.price * runs : 0;
+  const after = me.balance - total;
+  const ghost = runs === 1 && quote?.ok && quote.start_at && quote.end_at && quote.gpu_ids ? { start: quote.start_at, end: quote.end_at, gpuIds: quote.gpu_ids } : null;
+  const action = !quote?.ok ? "Book"
+    : runs > 1 ? `Start ${runs} ${splitParts ? "parts" : "runs"} for ${credits(total)}`
+    : when === "reserve" ? `Reserve for ${credits(quote.price)}` : quote.queued ? "Join the queue" : `Start now for ${credits(quote.price)}`;
 
   return (
     <div className="page">
@@ -217,6 +240,49 @@ export default function Book() {
                     {needCommand ? "Upload your code or type the command to run." : "Runs in the folder with your files. A leading python uses the lab PC's Python."}
                   </span>
                 </label>
+                <div className="field" role="radiogroup" aria-labelledby="spread-label">
+                  <span className="field__label" id="spread-label">Use several GPUs at the same time?</span>
+                  <label className="check">
+                    <input type="radio" name="spread" checked={spread === "one"} onChange={() => setSpread("one")} />
+                    <span>No, run it once</span>
+                  </label>
+                  <label className="check">
+                    <input type="radio" name="spread" checked={spread === "sweep"} onChange={() => setSpread("sweep")} />
+                    <span>Try several settings at once (one GPU per setting)</span>
+                  </label>
+                  <label className="check">
+                    <input type="radio" name="spread" checked={spread === "split"} onChange={() => setSpread("split")} />
+                    <span>Split the work across several GPUs (each GPU does a part of the data)</span>
+                  </label>
+                </div>
+                {spread === "sweep" && (
+                  <label className="field">
+                    <span className="field__label">One line per run</span>
+                    <textarea className="input--code" rows={4} value={variants} onChange={(e) => setVariants(e.target.value)} spellCheck={false} />
+                    <span className="field__hint">
+                      Each line is added to the command and runs as its own job on its own GPU, on whichever computers are free, all at the same time.
+                      {runLines.length > 0 && ` ${runLines.length} run${runLines.length === 1 ? "" : "s"}.`}
+                    </span>
+                  </label>
+                )}
+                {spread === "split" && (
+                  <label className="field">
+                    <span className="field__label">Number of parts</span>
+                    <input className="input--small" type="number" min={2} max={8} value={parts}
+                      onChange={(e) => setParts(Math.max(2, Math.min(8, Number(e.target.value) || 2)))} />
+                    <span className="field__hint">
+                      The same script runs {parts} times at once, each on its own GPU, often on different computers. Add these
+                      lines so each part only works on its own slice of your data. Write your table to <code>output/results.csv</code>:
+                      the download merges every part into one file. If a computer goes offline, its part re-runs on another GPU.
+                    </span>
+                  </label>
+                )}
+                {spread === "split" && (
+                  <div className="snippet">
+                    <pre className="input--code">{SHARD_SNIPPET}</pre>
+                    <CopyButton text={SHARD_SNIPPET} label="Copy code" />
+                  </div>
+                )}
               </>
             )}
           </fieldset>
@@ -231,7 +297,7 @@ export default function Book() {
                   <output aria-live="polite">{gpus}</output>
                   <button type="button" onClick={() => setGpus(Math.min(4, gpus + 1))} aria-label="One GPU more" disabled={gpus >= 4}>+</button>
                 </div>
-                <span className="field__hint">All on the same lab PC.</span>
+                <span className="field__hint">{runs > 1 ? "For each run." : "All on the same lab PC."}</span>
               </div>
               <label className="field">
                 <span className="field__label">Duration</span>
@@ -241,6 +307,12 @@ export default function Book() {
                 <span className="field__hint">The job is stopped when the time is up.</span>
               </label>
             </div>
+            {kind === "script" && gpus > 1 && (
+              <label className="check">
+                <input type="checkbox" checked={perGpu} onChange={(e) => setPerGpu(e.target.checked)} />
+                <span>Use all {gpus} GPUs together: start one process per GPU with torchrun (PyTorch DistributedDataParallel)</span>
+              </label>
+            )}
           </fieldset>
 
           <fieldset className="group">
@@ -322,7 +394,7 @@ export default function Book() {
           {quote?.ok && (
             <dl className="facts">
               <dt>Price</dt>
-              <dd className="facts__price">{credits(quote.price)}</dd>
+              <dd className="facts__price">{credits(total)}{runs > 1 && <span className="table__sub">{runs} {splitParts ? "parts" : "runs"} at {credits(quote.price)} each</span>}</dd>
               <dt>{quote.queued ? "Expected start" : "Starts"}</dt>
               <dd>
                 {quote.queued

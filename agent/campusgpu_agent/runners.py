@@ -17,6 +17,10 @@ import psutil
 from .config import AgentConfig
 
 PROTECTED_ENV = ("CUDA_", "NVIDIA_", "CAMPUSGPU_", "PYTHONUNBUFFERED")
+# Set by the server for parallel runs and split jobs (never by the user: the server drops user-given
+# CAMPUSGPU_* names), so they pass through. Everything else under a protected prefix is the agent's.
+SERVER_ENV = {"CAMPUSGPU_RUN_INDEX", "CAMPUSGPU_RUN_COUNT", "CAMPUSGPU_RUN_ARGS",
+              "CAMPUSGPU_SHARD_INDEX", "CAMPUSGPU_SHARD_COUNT"}
 DEFAULT_ALLOWED_IMAGES = ["pytorch/*", "tensorflow/*", "nvcr.io/nvidia/*", "python:*", "jupyter/*", "ubuntu:*",
                           "nvidia/cuda:*"]
 
@@ -42,7 +46,9 @@ def port_open(port: int) -> bool:
 def user_env(spec: dict) -> dict:
     out = {}
     for k, v in (spec.get("env") or {}).items():
-        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(k)) and not str(k).upper().startswith(PROTECTED_ENV):
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(k)):
+            continue
+        if str(k) in SERVER_ENV or not str(k).upper().startswith(PROTECTED_ENV):
             out[str(k)] = str(v)
     return out
 
@@ -91,8 +97,8 @@ class Handle:
 
     def terminate(self, grace: float = 10.0) -> None:
         if self.kind == "docker" and self.container:
-            subprocess.run(["docker", "stop", "-t", str(int(grace)), self.container], capture_output=True, timeout=grace + 30)
-            subprocess.run(["docker", "rm", "-f", self.container], capture_output=True, timeout=30)
+            subprocess.run(["docker", "stop", "-t", str(int(grace)), self.container], capture_output=True, timeout=grace + 30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            subprocess.run(["docker", "rm", "-f", self.container], capture_output=True, timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         kill_tree(self.popen.pid, grace)
 
 

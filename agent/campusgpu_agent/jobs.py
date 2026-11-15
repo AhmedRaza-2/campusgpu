@@ -216,8 +216,14 @@ class Job(threading.Thread):
                 break
             time.sleep(1)
         if started:
-            self.mgr.finish(self.bid, {"state": "finished", "exit_code": exit_code, "message":
-                                       f"Exited with code {exit_code}" if exit_code else ""})
+            payload = {"state": "finished", "exit_code": exit_code,
+                       "message": f"Exited with code {exit_code}" if exit_code else ""}
+            if self.mgr.stopping and exit_code != 0:
+                # We killed it because this PC's agent is going away (shutdown, window closed): that is
+                # the computer failing, not the user's program, so the server may re-run it elsewhere.
+                payload |= {"lost": True, "leaving": True,
+                            "message": "The GPU computer's agent was stopped (shut down or closed)"}
+            self.mgr.finish(self.bid, payload)
         else:
             self.mgr.finish(self.bid, {"state": "failed_to_start", "message": message or "unknown error"})
         shutil.rmtree(self.workdir, ignore_errors=True)
@@ -249,6 +255,7 @@ class JobManager:
         self.jobs: dict[str, Job] = {}
         self.lock = threading.RLock()
         self.seen: list[str] = []
+        self.stopping = False   # set while the agent shuts down: jobs it ends are "lost", not failed
         self.pids: dict[str, dict] = {}
         self.outbox: list[dict] = []
         self.clock_offset = timedelta(0)
@@ -285,12 +292,12 @@ class JobManager:
             if self.cfg.runner == "docker":  # containers belong to the docker daemon, not to us
                 try:
                     import subprocess
-                    subprocess.run(["docker", "rm", "-f", f"cgpu-{bid}"], capture_output=True, timeout=60)
+                    subprocess.run(["docker", "rm", "-f", f"cgpu-{bid}"], capture_output=True, timeout=60, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                 except (OSError, subprocess.SubprocessError):
                     pass
             if not any(o["bid"] == bid for o in self.outbox):
                 self.outbox.append({"bid": bid, "payload": {"state": "finished", "exit_code": -9,
-                                                            "message": "The lab PC agent restarted; the job was lost"}})
+                                                            "message": "The lab PC agent restarted; the job was lost", "lost": True}})
         self.pids = {}
         self._save_state()
 
@@ -377,7 +384,7 @@ class JobManager:
                     if not any(o["bid"] == bid for o in self.outbox):
                         # we started it earlier but lost it (agent restart): tell the server
                         self.outbox.append({"bid": bid, "payload": {"state": "finished", "exit_code": -9,
-                                           "message": "The lab PC agent restarted; the job was lost"}})
+                                           "message": "The lab PC agent restarted; the job was lost", "lost": True}})
                         self._save_state()
                     continue
                 busy = {i for j in self.jobs.values() for i in j.gpu_indices}
@@ -400,6 +407,7 @@ class JobManager:
 
     def shutdown(self) -> None:
         with self.lock:
+            self.stopping = True
             jobs = list(self.jobs.values())
         for job in jobs:
             job.request_stop("agent shutting down")

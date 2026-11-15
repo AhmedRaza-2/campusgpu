@@ -11,3 +11,9 @@ server/.env
 *.log
 .DS_Store
 demo-data/
+tools/bin/
+# SSH private keys for the cloud server - never commit
+*.pem
+campusgpu-key.pem
+id_rsa
+id_rsa.pub

@@ -14,7 +14,7 @@ from sqlalchemy.orm import sessionmaker
 
 from . import clock, controller
 from .config import Settings
-from .db import Base, make_engine
+from .db import Base, make_engine, upgrade_schema
 from .deps import Context
 from .scheduling import BookingError
 
@@ -31,6 +31,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     engine = make_engine(settings.db_url())
     from . import models  # noqa: F401  (register tables)
     Base.metadata.create_all(engine)
+    added = upgrade_schema(engine)
+    if added:
+        logging.getLogger("campusgpu").info("database upgraded: added %s", ", ".join(added))
     from .tunnel import TunnelHub
     ctx = Context(settings=settings, engine=engine,
                   session_factory=sessionmaker(bind=engine, expire_on_commit=False), tunnel=TunnelHub(),
@@ -60,8 +63,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
 
 def _include_routers(app: FastAPI) -> None:
-    from . import routes_admin, routes_agent, routes_auth, routes_bookings, routes_cluster, routes_wallet, tunnel
+    from . import (routes_admin, routes_agent, routes_auth, routes_bookings, routes_cluster, routes_join,
+                   routes_share, routes_wallet, tunnel)
     app.include_router(routes_agent.router)
+    app.include_router(routes_join.router)
+    app.include_router(routes_share.router)
     app.include_router(routes_auth.router)
     app.include_router(routes_wallet.router)
     app.include_router(routes_cluster.router)

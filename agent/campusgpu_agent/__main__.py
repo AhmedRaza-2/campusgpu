@@ -12,7 +12,7 @@ import sys
 
 import psutil
 
-from . import __version__, api
+from . import __version__, api, full_version
 from .agent import Agent, make_probe
 from .config import AgentConfig, default_home
 from .gpu import NvidiaSmiProbe, SimulatedProbe
@@ -58,7 +58,7 @@ def cmd_register(args) -> int:
     payload = {
         "code": args.code, "name": args.name or platform.node(), "hostname": platform.node(),
         "os": f"{platform.system()} {platform.release()}", "lab": args.lab, "runner": args.runner,
-        "gpu_source": cfg.gpu_source, "agent_version": __version__, "cpu_count": os.cpu_count() or 0,
+        "gpu_source": cfg.gpu_source, "agent_version": full_version(), "cpu_count": os.cpu_count() or 0,
         "ram_gb": round(psutil.virtual_memory().total / 2**30),
     }
     try:
@@ -69,6 +69,17 @@ def cmd_register(args) -> int:
     cfg.node_token, cfg.node_id, cfg.name = resp["node_token"], resp["node_id"], resp["name"]
     path = cfg.save()
     print(f"Registered as node '{cfg.name}' (id {cfg.node_id}). Config saved to {path}")
+    return 0
+
+
+def cmd_set_server(args) -> int:
+    """Point an enrolled agent at a new server address (same server, new URL: e.g. a new tunnel address)."""
+    cfg = AgentConfig.load(args.home)
+    old, cfg.server = cfg.server, args.server.rstrip("/")
+    if args.python:
+        cfg.python_exe = args.python
+    cfg.save()
+    print(f"Server address changed from {old} to {cfg.server}. Restart the agent to use it.")
     return 0
 
 
@@ -128,6 +139,12 @@ def main(argv=None) -> int:
     r.add_argument("--insecure", action="store_true", help="skip TLS verification")
     r.add_argument("--home", default="", help="agent folder (default: %%ProgramData%%\\CampusGPU)")
     r.set_defaults(fn=cmd_register)
+
+    ss = sub.add_parser("set-server", help="change the server address of an enrolled PC")
+    ss.add_argument("--server", required=True)
+    ss.add_argument("--python", default="", help="also change the python used to run jobs")
+    ss.add_argument("--home", default="")
+    ss.set_defaults(fn=cmd_set_server)
 
     for name, fn, helptext in (("run", cmd_run, "run the agent"), ("probe", cmd_probe, "show detected GPUs"),
                                ("status", cmd_status, "show configuration")):

@@ -32,10 +32,28 @@ def finish(db: Session, b: Booking, now: datetime, status: str, reason: str, *,
     if refund > 0:
         ledger.post(db, b.user_id, refund, "refund", booking_id=b.id, note=f"{status}: {reason}")
         b.refunded += refund
+    pay_owner(db, b, status)
     level = "warn" if status in ("failed", "node_lost", "expired") else "info"
     events.record(db, "job", f"'{b.title or b.id}' {status}: {reason}" + (f" (refunded {refund})" if refund else ""),
                   level=level, node_id=b.node_id, booking_id=b.id, user_id=b.user_id)
     return refund
+
+
+def pay_owner(db: Session, b: Booking, status: str) -> int:
+    """The owner of a shared PC earns a share of what the user finally paid (price minus refunds).
+
+    Runs exactly once per booking, inside the same transaction that settles the user's refund, so
+    the two can never disagree. Nothing for the owner's own sessions, or when the PC dropped out.
+    """
+    node = b.node
+    if node is None or node.owner_id is None or node.owner_id == b.user_id or status == "node_lost":
+        return 0
+    paid = b.price - b.refunded
+    amount = paid * settings_store.get_int(db, "owner_share_pct") // 100
+    if amount <= 0:
+        return 0
+    ledger.post(db, node.owner_id, amount, "earning", booking_id=b.id, note=f"{node.name}: {b.title}"[:300])
+    return amount
 
 
 def request_stop(db: Session, b: Booking, now: datetime, reason: str) -> None:
@@ -80,10 +98,15 @@ def agent_running(db: Session, b: Booking, now: datetime, port: int | None) -> N
         events.record(db, "job", f"'{b.title or b.id}' is running", node_id=b.node_id, booking_id=b.id, user_id=b.user_id)
 
 
-def agent_finished(db: Session, b: Booking, now: datetime, exit_code: int | None, message: str = "") -> None:
+def agent_finished(db: Session, b: Booking, now: datetime, exit_code: int | None, message: str = "",
+                   lost: bool = False) -> None:
     if b.status not in LIVE:
         return
-    if b.status == "stopping":
+    if lost and b.status != "stopping":
+        # The computer went away (agent shut down or restarted), not a bug in the user's program:
+        # treat it like a lost PC (refund rules of node_lost; a part of a parallel job is re-run).
+        finish(db, b, now, "node_lost", message or "The GPU computer stopped the job", exit_code=exit_code)
+    elif b.status == "stopping":
         finish(db, b, now, "completed", b.end_reason or "Stopped", exit_code=exit_code)
     elif exit_code in (0, None):
         finish(db, b, now, "completed", "Finished successfully", exit_code=exit_code)

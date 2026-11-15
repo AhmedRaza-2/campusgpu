@@ -4,11 +4,11 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from typing import Optional
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 from sqlalchemy import func, select
 
-from . import accounts, clock, cluster, events, ledger, lifecycle, scheduling, settings_store
+from . import accounts, clock, cluster, events, ledger, lifecycle, routes_join, scheduling, settings_store
 from .clock import iso
 from .deps import DB, AdminUser, Ctx
 from .models import (OCCUPYING, TERMINAL, Booking, EnrollmentCode, Event, Gpu, LedgerEntry, MetricSample, Node, User)
@@ -70,16 +70,23 @@ def patch_node(node_id: int, body: NodePatch, admin: AdminUser, db: DB):
 class CodeIn(BaseModel):
     label: str = ""
     hours: int = 24
+    install_ml: bool = True    # also set up PyTorch + JupyterLab for the jobs (large download)
+    no_admin: bool = False     # the PC has no administrator rights: share while a window stays open
 
 
 @router.post("/enrollment-codes")
-def create_code(body: CodeIn, admin: AdminUser, db: DB, ctx: Ctx):
+def create_code(body: CodeIn, request: Request, admin: AdminUser, db: DB, ctx: Ctx):
     code = cluster.enrollment_code(db, body.label, admin.id, clock.now(), max(1, min(body.hours, 24 * 14)))
-    url = ctx.settings.public_url.rstrip("/")
-    return {"code": code.code, "label": code.label, "expires_at": iso(code.expires_at),
-            "server": url,
-            "register_command": f"python -m campusgpu_agent register --server {url} --code {code.code}",
-            "installer_command": f'powershell -ExecutionPolicy Bypass -File install_agent.ps1 -Server {url} -Code {code.code}'}
+    return routes_join.code_response(request, ctx.settings, code, body.install_ml, body.no_admin)
+
+
+@router.get("/enrollment-codes/{code}")
+def code_status(code: str, admin: AdminUser, db: DB):
+    """waiting | connected | expired, so the 'Add a lab PC' page can show when the PC has joined."""
+    row = db.get(EnrollmentCode, code.strip().upper())
+    if row is None:
+        raise HTTPException(404, "Unknown code")
+    return routes_join.code_status(db, row)
 
 
 @router.get("/enrollment-codes")
@@ -105,6 +112,7 @@ class UserPatch(BaseModel):
     role: Optional[str] = None
     status: Optional[str] = None
     credit_limit: Optional[int] = None
+    reset_password: bool = False  # public site: the user chooses a new one with the invite key
 
 
 @router.patch("/users/{user_id}")
@@ -130,6 +138,9 @@ def patch_user(user_id: int, body: UserPatch, admin: AdminUser, db: DB):
         if body.status == "active" and was != "active":
             accounts.grant_welcome(db, user)
         events.record(db, "user", f"Admin set {user.email} to {body.status}", user_id=user.id)
+    if body.reset_password and user.password_hash:
+        user.password_hash = None
+        events.record(db, "user", f"Admin {admin.email} reset the password of {user.email}", user_id=user.id)
     return user_dict(user)
 
 

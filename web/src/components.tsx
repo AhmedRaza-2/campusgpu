@@ -1,5 +1,6 @@
-import { ReactNode, useState } from "react";
-import type { BookingStatus, Gpu, NodeInfo, TimelineData } from "./api";
+import { ReactNode, useEffect, useState } from "react";
+import { api } from "./api";
+import type { BookingStatus, CodeInfo, CodeStatus, Gpu, NodeInfo, TimelineData } from "./api";
 import { STATUS_LABEL, cx, fmtTime, fmtWhen, gb, shortGpuName } from "./util";
 
 /* ---------- GPU state words ---------------------------------------------------- */
@@ -16,6 +17,8 @@ export function gpuStateText(g: Gpu): string {
       return "Maintenance";
     case "disabled":
       return "Switched off";
+    case "off_hours":
+      return "Not shared at this hour";
     default:
       return "Not responding";
   }
@@ -96,6 +99,7 @@ export function Chassis({ node, onPick, extra }: { node: NodeInfo; onPick?: (g: 
         <h3 className="chassis__name">{node.name}</h3>
         <span className="chassis__status">{status}</span>
         <span className="chassis__rate">{node.rate} credits per GPU-hour</span>
+        {node.owner_name && <span className="chassis__owner">Shared by {node.owner_name}</span>}
       </header>
       <div className="chassis__slots">
         {node.gpus.length === 0 ? <p className="muted">No GPUs reported yet.</p> : node.gpus.map((g) => <GpuSlot key={g.id} gpu={g} onPick={onPick} />)}
@@ -161,6 +165,64 @@ export function CopyButton({ text, label = "Copy" }: { text: string; label?: str
   );
 }
 
+/* ---------- setup link for a GPU computer (Admin > Lab PCs and Share a GPU) --------------------- */
+function JoinStatus({ statusUrl }: { statusUrl: string }) {
+  const [s, setS] = useState<CodeStatus | null>(null);
+  useEffect(() => {
+    let live = true;
+    const load = () => api.get<CodeStatus>(statusUrl).then((v) => { if (live) setS(v); }).catch(() => undefined);
+    load();
+    const t = window.setInterval(load, 3000);
+    return () => { live = false; window.clearInterval(t); };
+  }, [statusUrl]);
+  if (!s || s.status === "waiting") {
+    return <Notice kind="info">Waiting for the computer to connect. This updates by itself. Installing PyTorch can take 10 to 20 minutes.</Notice>;
+  }
+  if (s.status === "expired") return <Notice kind="warn">This setup link has expired. Make a new one.</Notice>;
+  const n = s.node!;
+  const gpus = n.gpus.map((g) => shortGpuName(g.name));
+  return (
+    <Notice kind="success">
+      <strong>{n.name} has joined the pool.</strong>{" "}
+      {gpus.length > 0 ? `GPUs: ${gpus.join(", ")}.` : "Waiting for its first GPU report."}{" "}
+      {n.status === "online" ? "It is online and can be booked." : ""}
+    </Notice>
+  );
+}
+
+export function SetupLinkPanel({ made, statusUrl }: { made: CodeInfo; statusUrl: string }) {
+  return (
+    <div className="enroll__made">
+      {made.reach === "this-computer" && (
+        <Notice kind="warn">
+          The address <strong>{made.server}</strong> only works on this computer, so a computer elsewhere cannot use it.
+          Start the server with <code>start-server.cmd</code> (it adds a public address) or open this portal through an
+          address the other computer can reach, then make the link again.
+        </Notice>
+      )}
+      {made.reach === "local-network" && (
+        <Notice kind="info">The address {made.server} works for computers on the same network as the server. For a computer in another place, use a public address.</Notice>
+      )}
+      <ol className="steps">
+        <li>
+          On the computer with the GPU, open this link in a browser, then double-click the file it downloads
+          {made.no_admin ? "." : " and allow it to run as administrator."}
+          <div className="cmdline"><code>{made.join_file_url}</code><CopyButton text={made.join_file_url} /></div>
+        </li>
+        <li>
+          Or, on that computer, paste this into PowerShell{made.no_admin ? "." : ". It asks for administrator rights by itself."}
+          <div className="cmdline"><code>{made.join_command}</code><CopyButton text={made.join_command} /></div>
+        </li>
+        <li>
+          The setup finds the GPU, installs what is needed and connects. The link works once and expires {fmtWhen(made.expires_at)}.
+          {made.no_admin && " The GPU is shared while that window stays open. A desktop shortcut, Share my GPU, starts it again later."}
+        </li>
+      </ol>
+      <JoinStatus statusUrl={statusUrl} />
+    </div>
+  );
+}
+
 /* ---------- timeline: who has which GPU, when --------------------------------------------- */
 export function Timeline({ data, ghost }: { data: TimelineData; ghost?: { start: string; end: string; gpuIds: number[] } | null }) {
   const from = new Date(data.from).getTime();
@@ -207,9 +269,9 @@ export function Timeline({ data, ghost }: { data: TimelineData; ghost?: { start:
                 return (
                   <span
                     key={i}
-                    className={cx("tl__bar", b.mine ? "tl__bar--mine" : "tl__bar--other", z < now && "tl__bar--past")}
+                    className={cx("tl__bar", b.closed ? "tl__bar--closed" : b.mine ? "tl__bar--mine" : "tl__bar--other", z < now && "tl__bar--past")}
                     style={{ left: pos(a), width: width(a, z) }}
-                    title={`${b.mine ? b.title || "Your booking" : "Booked"}: ${fmtWhen(b.start)} to ${fmtTime(b.end)}`}
+                    title={`${b.closed ? "Not shared" : b.mine ? b.title || "Your booking" : "Booked"}: ${fmtWhen(b.start)} to ${fmtTime(b.end)}`}
                   />
                 );
               })}
@@ -228,6 +290,7 @@ export function Timeline({ data, ghost }: { data: TimelineData; ghost?: { start:
       <div className="tl__legend">
         <span><i className="tl__key tl__key--mine" /> Your bookings</span>
         <span><i className="tl__key tl__key--other" /> Booked by others</span>
+        {data.gpus.some((g) => g.busy.some((b) => b.closed)) && <span><i className="tl__key tl__key--closed" /> Not shared by its owner</span>}
         {ghost && <span><i className="tl__key tl__key--ghost" /> The booking you are making</span>}
         <span><i className="tl__key tl__key--now" /> Now</span>
       </div>

@@ -1,6 +1,8 @@
 """Sign-in: Google (university accounts) and a dev login for demos/tests."""
 from __future__ import annotations
 
+import secrets
+import time
 from typing import Optional
 from urllib.parse import quote, urlencode
 
@@ -11,9 +13,13 @@ from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 
 from . import accounts, clock
+from .config import rules_allow_all
+from sqlalchemy import select
+
 from .deps import DB, Ctx, CurrentUser
-from .security import (SESSION_COOKIE, SESSION_HOURS, create_session_token, create_state_token,
-                       read_state_token)
+from .models import User
+from .security import (GOOGLE_ONLY, MIN_PASSWORD, SESSION_COOKIE, SESSION_HOURS, check_password,
+                       create_session_token, create_state_token, hash_password, read_state_token)
 from .serializers import user_dict
 
 router = APIRouter(prefix="/api", tags=["auth"])
@@ -32,7 +38,9 @@ def _set_cookie(response: Response, ctx_settings, user_id: int) -> None:
 def auth_config(ctx: Ctx):
     s = ctx.settings
     return {"app_name": s.app_name, "google": bool(s.google_client_id and s.google_client_secret),
-            "dev_login": s.dev_login, "allow_external": s.allow_external,
+            "dev_login": s.dev_login and not s.public_site, "dev_login_key_required": bool(s.dev_login_key),
+            "password_login": s.public_site, "invite_key_required": s.public_site and bool(s.account_key()),
+            "allow_external": s.allow_external, "allow_all": rules_allow_all(s.uni_email_rules),
             "uni_rules_configured": bool(s.uni_email_rules.strip())}
 
 
@@ -40,18 +48,100 @@ class DevLogin(BaseModel):
     email: str
     name: str = ""
     role: Optional[str] = None
+    key: str = ""
+
+
+# Wrong keys / passwords per client address (and per email address for passwords):
+# at most MAX_KEY_FAILURES in KEY_WINDOW seconds.
+MAX_KEY_FAILURES, KEY_WINDOW = 8, 60.0
+MAX_EMAIL_FAILURES, EMAIL_WINDOW = 20, 900.0
+_key_failures: dict[str, list[float]] = {}
+
+
+def _client(request: Request) -> str:
+    return request.client.host if request.client else "?"
+
+
+def _throttled(key: str, limit: int, window: float) -> list[float]:
+    now = time.monotonic()
+    recent = [t for t in _key_failures.get(key, []) if now - t < window]
+    if len(recent) >= limit:
+        raise HTTPException(429, "Too many wrong tries. Wait a minute and try again.")
+    return recent
+
+
+def _failed(key: str, recent: list[float]) -> None:
+    _key_failures[key] = recent + [time.monotonic()]
+
+
+def _check_login_key(request: Request, expected: str, given: str, what: str = "test key") -> None:
+    if not expected:
+        return
+    who = _client(request)
+    recent = _throttled(who, MAX_KEY_FAILURES, KEY_WINDOW)
+    if not secrets.compare_digest(given.encode(), expected.encode()):
+        _failed(who, recent)
+        raise HTTPException(403, f"That {what} is not correct.")
+    _key_failures.pop(who, None)
 
 
 @router.post("/auth/dev-login")
-def dev_login(body: DevLogin, response: Response, db: DB, ctx: Ctx):
-    if not ctx.settings.dev_login:
+def dev_login(body: DevLogin, request: Request, response: Response, db: DB, ctx: Ctx):
+    if not ctx.settings.dev_login or ctx.settings.public_site:
         raise HTTPException(404, "Dev login is disabled")
+    _check_login_key(request, ctx.settings.dev_login_key, body.key.strip())
     try:
         user = accounts.login_user(db, ctx.settings, body.email, body.name, dev_role=body.role)
     except accounts.LoginDenied as exc:
         raise HTTPException(403, str(exc))
     db.flush()
     _set_cookie(response, ctx.settings, user.id)
+    return user_dict(user)
+
+
+class PasswordLogin(BaseModel):
+    email: str
+    password: str
+    name: str = ""
+    key: str = ""  # the invite key, only needed to create an account
+
+
+@router.post("/auth/password-login")
+def password_login(body: PasswordLogin, request: Request, response: Response, db: DB, ctx: Ctx):
+    """Public site sign-in. An existing account signs in with its password. A new email address
+    becomes an account when the invite key is right; its first password is set then."""
+    s = ctx.settings
+    if not s.public_site:
+        raise HTTPException(404, "Password sign-in is not enabled on this server")
+    email = body.email.strip().lower()
+    who, per_email = _client(request), "email:" + email
+    recent_ip = _throttled(who, MAX_KEY_FAILURES, KEY_WINDOW)
+    recent_email = _throttled(per_email, MAX_EMAIL_FAILURES, EMAIL_WINDOW)
+    user = db.scalar(select(User).where(User.email == email))
+    if user is not None and user.password_hash == GOOGLE_ONLY:
+        raise HTTPException(403, "This account signs in with Google. Use the Google button.")
+    if user is not None and user.password_hash:
+        if not check_password(body.password, user.password_hash):
+            _failed(who, recent_ip)
+            _failed(per_email, recent_email)
+            raise HTTPException(403, "Wrong email or password.")
+        _key_failures.pop(per_email, None)
+    else:
+        # A new account (or one whose password an admin reset): the invite key proves the person was invited.
+        if s.account_key() and not body.key.strip():
+            raise HTTPException(403, "New here? Enter the invite key to create your account."
+                                if user is None else "Your password was reset. Enter the invite key to choose a new one.")
+        _check_login_key(request, s.account_key(), body.key.strip(), "invite key")
+        if len(body.password) < MIN_PASSWORD:
+            raise HTTPException(400, f"Choose a password of at least {MIN_PASSWORD} characters.")
+    try:
+        user = accounts.login_user(db, s, email, body.name)
+    except accounts.LoginDenied as exc:
+        raise HTTPException(403, str(exc))
+    if not user.password_hash:
+        user.password_hash = hash_password(body.password)
+    db.flush()
+    _set_cookie(response, s, user.id)
     return user_dict(user)
 
 
@@ -112,6 +202,8 @@ def google_callback(request: Request, db: DB, ctx: Ctx, code: str = "", state: s
         user = accounts.login_user(db, s, claims["email"], claims.get("name", ""), claims.get("picture", ""))
     except accounts.LoginDenied as exc:
         return fail(str(exc))
+    if not user.password_hash:  # proven by Google: nobody may take this address over with an invite key
+        user.password_hash = GOOGLE_ONLY
     db.flush()
     resp = RedirectResponse(st.get("next") or "/")
     _set_cookie(resp, s, user.id)

@@ -10,6 +10,7 @@ const KIND_LABEL: Record<string, string> = {
   bonus: "Welcome credits",
   charge: "Booking",
   refund: "Refund",
+  earning: "Earned from your shared GPU",
   adjust: "Adjusted by an admin",
 };
 

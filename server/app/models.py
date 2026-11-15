@@ -36,6 +36,8 @@ class User(Base):
     credit_limit: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=clock.now)
     last_login_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
+    # Public site sign-in: "scrypt$<salt>$<hash>", or "!google" (signs in with Google only), or None.
+    password_hash: Mapped[Optional[str]] = mapped_column(String(200), nullable=True, default=None)
 
     @property
     def is_internal(self) -> bool:
@@ -63,9 +65,16 @@ class Node(Base):
     allow_external: Mapped[bool] = mapped_column(Boolean, default=False)  # isolated enough for outsiders
     notes: Mapped[str] = mapped_column(Text, default="")
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=clock.now)
+    # A PC shared by a user (None = a university lab PC managed by the admins).
+    owner_id: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
+    # Daily sharing hours as minutes after midnight UTC; both None = always shared. The window may
+    # wrap past midnight (start > end, e.g. 18:00-08:00).
+    share_start_min: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    share_end_min: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
 
     gpus: Mapped[list["Gpu"]] = relationship(back_populates="node", order_by="Gpu.index",
                                              cascade="all, delete-orphan", lazy="selectin")
+    owner: Mapped[Optional["User"]] = relationship(lazy="joined", foreign_keys=[owner_id])
 
     @property
     def status(self) -> str:
@@ -103,6 +112,7 @@ class EnrollmentCode(Base):
     expires_at: Mapped[datetime] = mapped_column(UTCDateTime)
     used_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
     node_id: Mapped[Optional[int]] = mapped_column(ForeignKey("nodes.id"), nullable=True)
+    owner_id: Mapped[Optional[int]] = mapped_column(ForeignKey("users.id"), nullable=True)  # the PC will belong to
 
 
 booking_gpus = Table(
@@ -114,7 +124,8 @@ booking_gpus = Table(
 
 class Booking(Base):
     __tablename__ = "bookings"
-    __table_args__ = (Index("ix_bookings_node_status", "node_id", "status"),)
+    __table_args__ = (Index("ix_bookings_node_status", "node_id", "status"),
+                      Index("ix_bookings_user_request", "user_id", "client_request_id"))
     id: Mapped[str] = mapped_column(String(20), primary_key=True, default=lambda: new_id("b"))
     user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     node_id: Mapped[Optional[int]] = mapped_column(ForeignKey("nodes.id"), nullable=True)
@@ -156,6 +167,15 @@ class Booking(Base):
     log_size: Mapped[int] = mapped_column(Integer, default=0)
     has_artifacts: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=clock.now)
+
+    group_id: Mapped[Optional[str]] = mapped_column(String(20), nullable=True, index=True)  # runs of one sweep
+    client_request_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)   # idempotent create
+    last_active_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True) # GPU last seen busy
+    idle_release_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)  # set once warned
+    # Re-execution of a group part lost to a PC/network failure (parallel.retry_lost_parts).
+    attempt: Mapped[int] = mapped_column(Integer, default=1)
+    retry_of: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)    # the attempt this one re-runs
+    retried_by: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)  # None = newest; "" = gave up
 
     user: Mapped[User] = relationship(lazy="joined")
     node: Mapped[Optional[Node]] = relationship(lazy="joined")

@@ -12,6 +12,7 @@ from . import clock, scheduling
 from .clock import iso, parse_iso
 from .deps import DB, ActiveUser, Ctx, CurrentUser
 from .models import LIVE, OCCUPYING, Booking, Gpu, Node
+from .scheduling import off_hours
 from .serializers import node_dict
 
 router = APIRouter(prefix="/api", tags=["cluster"])
@@ -85,10 +86,16 @@ def timeline(user: CurrentUser, db: DB, hours: int = Query(24, ge=1, le=168), ba
                 "start": iso(b.start_at), "end": iso(b.end_at), "mine": b.user_id == user.id,
                 "title": b.title if b.user_id == user.id else "", "status": b.status, "booking_id": b.id if b.user_id == user.id else None})
     gpus = []
+    days = hours // 24 + 2
     for n in db.scalars(select(Node).order_by(Node.name)):
+        # hours the owner keeps for themselves: shown like a booking, so people see why a slot is not free
+        closed = [{"start": iso(s), "end": iso(e), "mine": False, "title": "", "status": "closed", "booking_id": None,
+                   "closed": True}
+                  for s, e in off_hours(n.share_start_min, n.share_end_min, now, days) if s < end and e > start]
         for g in n.gpus:
             gpus.append({"gpu_id": g.id, "node_id": n.id, "node": n.name, "index": g.index, "name": g.name,
-                         "memory_mb": g.memory_mb, "node_status": n.status, "busy": sorted(busy.get(g.id, []), key=lambda x: x["start"])})
+                         "memory_mb": g.memory_mb, "node_status": n.status,
+                         "busy": sorted(busy.get(g.id, []) + closed, key=lambda x: x["start"])})
     return {"from": iso(start), "to": iso(end), "now": iso(now), "gpus": gpus}
 
 

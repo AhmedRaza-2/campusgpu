@@ -1,19 +1,24 @@
 """Booking endpoints used by the portal."""
 from __future__ import annotations
 
+import csv
+import io
 import json
+import re
 import shutil
 import uuid
+import zipfile
 from typing import Annotated, Optional
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from sqlalchemy import select
+from starlette.background import BackgroundTask
 
-from . import clock, files, lifecycle, scheduling
+from . import clock, files, lifecycle, parallel, scheduling, settings_store
 from .clock import parse_iso
 from .deps import DB, ActiveUser, Ctx, CurrentUser
-from .models import TERMINAL, Booking
+from .models import TERMINAL, Booking, new_id
 from .serializers import booking_dict
 
 router = APIRouter(prefix="/api/bookings", tags=["bookings"])
@@ -48,6 +53,10 @@ def create(
     node_id: Annotated[Optional[int], Form()] = None,
     env: Annotated[str, Form()] = "{}",
     bundle: Annotated[Optional[UploadFile], File()] = None,
+    request_id: Annotated[str, Form()] = "",          # same id twice -> the first booking, never a second one
+    one_process_per_gpu: Annotated[bool, Form()] = False,  # torchrun: PyTorch DistributedDataParallel
+    variants: Annotated[str, Form()] = "",            # parallel runs: one line of extra arguments per run
+    shards: Annotated[int, Form()] = 0,               # split one job: N copies, each works on its slice of the data
 ):
     try:
         start = parse_iso(start_at) if start_at else None
@@ -56,7 +65,9 @@ def create(
             raise ValueError
     except ValueError:
         raise HTTPException(400, "Invalid start_at or env")
-    env_dict = {str(k)[:64]: str(v)[:512] for k, v in list(env_dict.items())[:20]}
+    # CAMPUSGPU_* names are set by the server and the agent only (run and slice numbers, output folder)
+    env_dict = {str(k)[:64]: str(v)[:512] for k, v in list(env_dict.items())[:20]
+                if not str(k).upper().startswith("CAMPUSGPU_")}
 
     tmp_path = None
     bundle_name = None
@@ -77,22 +88,185 @@ def create(
                 fh.write(chunk)
     if workload_type == "script" and not command.strip():
         command = _default_command(bundle_name)
+    runs = [line.strip() for line in variants.splitlines() if line.strip()]
+    split = shards > 0
+    if split and runs:
+        raise HTTPException(400, "Choose either several settings or splitting the work, not both")
+    if split:
+        runs = [""] * shards
+    request_id = request_id.strip()[:56]
 
-    params = scheduling.BookingParams(
-        mode=mode, gpus=gpus, minutes=minutes, start_at=start, workload_type=workload_type, title=title,
-        command=command, image=image, min_memory_mb=min_memory_gb * 1024, model=model, node_id=node_id, env=env_dict,
-        bundle_name=bundle_name)
+    def params_for(cmd: str, **kw) -> scheduling.BookingParams:
+        return scheduling.BookingParams(
+            mode=mode, gpus=gpus, minutes=minutes, start_at=start, workload_type=workload_type,
+            image=image, min_memory_mb=min_memory_gb * 1024, model=model, node_id=node_id, bundle_name=bundle_name,
+            command=cmd, **kw)
+
     try:
-        booking = scheduling.create_booking(db, ctx.settings, user, params)
+        if workload_type == "script" and one_process_per_gpu:
+            command = scheduling.one_process_per_gpu(command, gpus)
+        if not runs:
+            bookings = [scheduling.create_booking(db, ctx.settings, user, params_for(
+                command, title=title, env=env_dict, client_request_id=request_id or None))]
+        else:
+            bookings = _create_runs(db, ctx, user, runs, title, command, env_dict, request_id, params_for, split)
     except BaseException:
         if tmp_path:
             tmp_path.unlink(missing_ok=True)
         raise
     if tmp_path:
-        dest = files.uploads_dir(ctx.settings, booking.id)
-        dest.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(tmp_path), dest / bundle_name)
-    return booking_dict(booking)
+        for i, booking in enumerate(bookings):
+            dest = files.uploads_dir(ctx.settings, booking.id)
+            if (dest / bundle_name).exists():
+                continue  # a repeated request: the files are already there
+            dest.mkdir(parents=True, exist_ok=True)
+            if i == len(bookings) - 1:
+                shutil.move(str(tmp_path), dest / bundle_name)
+            else:
+                shutil.copyfile(tmp_path, dest / bundle_name)
+        tmp_path.unlink(missing_ok=True)
+    return booking_dict(bookings[0])
+
+
+def _create_runs(db, ctx, user, runs: list[str], title: str, command: str, env: dict, request_id: str,
+                 params_for, split: bool = False) -> list[Booking]:
+    """Several jobs at once, each placed on any free GPU of any PC, all running at the same time.
+
+    Sweep (split=False): one job per line of arguments (task parallelism: different settings).
+    Split (split=True): N copies of the same job; copy i gets CAMPUSGPU_SHARD_INDEX=i and
+    CAMPUSGPU_SHARD_COUNT=N and works on its own slice of the data (data parallelism, scatter).
+    The group download merges what the parts wrote (gather).
+
+    All jobs are created in the same transaction: if one of them cannot be booked (credits, limits),
+    the request fails as a whole and nothing is booked or charged.
+    """
+    if not command.strip():
+        raise HTTPException(400, "Parallel runs need a script to run")
+    limit = settings_store.get_int(db, "max_parallel_runs")
+    if not 2 <= len(runs) <= limit:
+        raise HTTPException(400, f"Split the work into 2 to {limit} parts" if split
+                            else f"Parallel runs: give between 2 and {limit} lines, one per run")
+    first = scheduling.find_by_request_id(db, user, f"{request_id}#1") if request_id else None
+    if first is not None:  # the same request again: return what it created
+        return list(db.scalars(select(Booking).where(Booking.group_id == first.group_id).order_by(Booking.created_at)))
+    group = new_id("g")
+    name = title.strip() or "Training job"
+    out = []
+    n = len(runs)
+    for i, args in enumerate(runs, start=1):
+        run_env = {**env, "CAMPUSGPU_RUN_INDEX": str(i), "CAMPUSGPU_RUN_COUNT": str(n), "CAMPUSGPU_RUN_ARGS": args[:500]}
+        if split:
+            run_env |= {"CAMPUSGPU_SHARD_INDEX": str(i - 1), "CAMPUSGPU_SHARD_COUNT": str(n)}
+        label = f"part {i} of {n}" if split else f"run {i} of {n}"
+        out.append(scheduling.create_booking(db, ctx.settings, user, params_for(
+            f"{command.strip()} {args}".strip(), title=f"{name} ({label})", env=run_env, group_id=group,
+            client_request_id=f"{request_id}#{i}" if request_id else None)))
+    return out
+
+
+GROUP_SUFFIX = re.compile(r" \((run|part) \d+ of \d+\)$")
+
+
+def _group_kind(rows: list[Booking]) -> str:
+    return "split" if (rows[0].env or {}).get("CAMPUSGPU_SHARD_COUNT") else "sweep"
+
+
+@router.get("/groups/{group_id}")
+def group(group_id: str, user: CurrentUser, db: DB):
+    """The newest attempt of every part, how the parallel run is going (speed-up, efficiency), and
+    the attempts that were replaced by a re-run after their PC failed."""
+    rows = _group(db, user, group_id)
+    parts = parallel.current_parts(rows)
+    return {"group_id": group_id, "title": GROUP_SUFFIX.sub("", rows[0].title), "kind": _group_kind(rows),
+            "runs": [booking_dict(b) | {"args": (b.env or {}).get("CAMPUSGPU_RUN_ARGS", ""), "part": parallel.run_index(b)}
+                     for b in parts],
+            "replaced": [booking_dict(b) | {"part": parallel.run_index(b)} for b in rows if b.retried_by],
+            "stats": parallel.group_stats(rows, clock.now())}
+
+
+@router.post("/groups/{group_id}/release")
+def release_group(group_id: str, user: ActiveUser, db: DB):
+    rows = _group(db, user, group_id, own=True)
+    scheduling.acquire_lock(db)
+    now = clock.now()
+    for b in rows:
+        if b.status not in TERMINAL and b.status != "stopping":
+            lifecycle.release(db, b, now)
+    return {"ok": True}
+
+
+@router.get("/groups/{group_id}/artifacts")
+def group_artifacts(group_id: str, user: CurrentUser, db: DB, ctx: Ctx):
+    """One zip with the results of every run (gather), plus merged tables:
+    summary.csv (which run, which arguments, which outcome), results.csv (every run's result.json
+    as one row) and combined_results.csv (every run's results.csv appended; for split jobs)."""
+    rows = _group(db, user, group_id)
+    tmp = ctx.settings.data_path() / "uploads" / "_tmp" / f"{group_id}-{uuid.uuid4().hex}.zip"
+    tmp.parent.mkdir(parents=True, exist_ok=True)
+    summary = [["run", "booking", "status", "exit_code", "arguments", "attempt"]]
+    results: list[dict] = []
+    combined: list[list[str]] = []
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+        # only the newest attempt of each part: a part re-run after a PC failure is counted once
+        for pos, b in enumerate(parallel.current_parts(rows), start=1):
+            i = parallel.run_index(b) or pos
+            args = (b.env or {}).get("CAMPUSGPU_RUN_ARGS", "")
+            summary.append([str(i), b.id, b.status, "" if b.exit_code is None else str(b.exit_code), args,
+                            str(b.attempt or 1)])
+            path = files.artifact_path(ctx.settings, b.id)
+            if b.has_artifacts and path.exists():
+                z.write(path, f"run-{i:02d}-{b.id}.zip")
+                _gather(path, i, args, results, combined)
+        z.writestr("summary.csv", _csv(summary))
+        z.writestr("parallel_stats.json", json.dumps(parallel.group_stats(rows, clock.now()), indent=2))
+        if results:
+            keys = ["run", "arguments"] + sorted({k for r in results for k in r} - {"run", "arguments"})
+            z.writestr("results.csv", _csv([keys] + [[_cell(r.get(k, "")) for k in keys] for r in results]))
+        if combined:
+            z.writestr("combined_results.csv", _csv(combined))
+    name = files.safe_name(GROUP_SUFFIX.sub("", rows[0].title))
+    return FileResponse(tmp, media_type="application/zip", filename=f"{name}-{group_id}.zip",
+                        background=BackgroundTask(lambda: tmp.unlink(missing_ok=True)))
+
+
+GATHER_MAX_BYTES = 50 * 1024 * 1024
+
+
+def _gather(zip_path, run: int, args: str, results: list[dict], combined: list[list[str]]) -> None:
+    """Read one run's result.json / results.csv (top level of its output folder) into the merged tables."""
+    try:
+        with zipfile.ZipFile(zip_path) as zf:
+            names = {n.lower(): n for n in zf.namelist()}
+            if "result.json" in names and zf.getinfo(names["result.json"]).file_size < GATHER_MAX_BYTES:
+                data = json.loads(zf.read(names["result.json"]).decode("utf-8", "replace"))
+                if isinstance(data, dict):
+                    results.append({**{str(k): v for k, v in data.items()}, "run": run, "arguments": args})
+            if "results.csv" in names and zf.getinfo(names["results.csv"]).file_size < GATHER_MAX_BYTES:
+                table = list(csv.reader(io.StringIO(zf.read(names["results.csv"]).decode("utf-8", "replace"))))
+                if table:
+                    if not combined:
+                        combined.append(["run"] + table[0])
+                    body = table[1:] if table[0] == combined[0][1:] else table
+                    combined.extend([str(run)] + row for row in body)
+    except (zipfile.BadZipFile, ValueError, KeyError, OSError):
+        pass  # one broken result never spoils the download of the others
+
+
+def _cell(v) -> str:
+    return json.dumps(v) if isinstance(v, (dict, list)) else str(v)
+
+
+def _csv(rows: list[list[str]]) -> str:
+    buf = io.StringIO()
+    csv.writer(buf, lineterminator="\n").writerows(rows)
+    return buf.getvalue()
+
+
+def _group(db, user, group_id: str, own: bool = False) -> list[Booking]:
+    rows = list(db.scalars(select(Booking).where(Booking.group_id == group_id).order_by(Booking.created_at)))
+    if not rows or (rows[0].user_id != user.id and (own or user.role != "admin")):
+        raise HTTPException(404, "Parallel runs not found")
+    return rows
 
 
 @router.get("")
@@ -140,6 +314,18 @@ def release(booking_id: str, user: ActiveUser, db: DB):
         lifecycle.release(db, b, clock.now())
     except ValueError as exc:
         raise HTTPException(409, str(exc))
+    return booking_dict(b)
+
+
+@router.post("/{booking_id}/keepalive")
+def keepalive(booking_id: str, user: ActiveUser, db: DB):
+    """'I'm still using it': restart the idle timer of a running session."""
+    b = _get(db, user, booking_id)
+    if b.user_id != user.id:
+        raise HTTPException(403, "Not your booking")
+    if b.status != "running":
+        raise HTTPException(409, f"The session is {b.status}")
+    b.last_active_at, b.idle_release_at = clock.now(), None
     return booking_dict(b)
 
 
