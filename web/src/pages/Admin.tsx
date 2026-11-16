@@ -1,9 +1,10 @@
 import { FormEvent, useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { api, Booking, CodeInfo, errorText, Me, NodeInfo } from "../api";
+import { AdminDepts, api, AuditReport, Booking, CodeInfo, DeptBrief, errorText, Me, NodeInfo, PriceInfo } from "../api";
 import { useAuth } from "../App";
 import { CopyButton, Empty, Notice, SetupLinkPanel, StatusChip, UtilChart } from "../components";
-import { cx, fmtAgo, fmtTime, fmtWhen, shortGpuName, usePoll } from "../util";
+import { credits, cx, fmtAgo, fmtTime, fmtWhen, gb, shortGpuName, usePoll } from "../util";
+import { RequestReview } from "./Requests";
 
 interface AdminOverview {
   gpus: number;
@@ -23,9 +24,17 @@ const TABS = [
   ["overview", "Overview"],
   ["nodes", "Lab PCs"],
   ["people", "People"],
+  ["departments", "Departments"],
+  ["requests", "Credit requests"],
+  ["prices", "GPU prices"],
   ["settings", "Settings"],
   ["activity", "Activity"],
 ] as const;
+
+/** Departments for selects (people, lab PCs). */
+function useDepartments() {
+  return usePoll(() => api.get<DeptBrief[]>("/api/departments"), 0);
+}
 
 export default function Admin() {
   const [params, setParams] = useSearchParams();
@@ -35,7 +44,7 @@ export default function Admin() {
       <div className="page__head">
         <div>
           <h1 className="page__title">Admin</h1>
-          <p className="page__lead">Run the pool: connect lab PCs, approve people, set prices and rules.</p>
+          <p className="page__lead">Run the pool: connect lab PCs, set up departments and their managers, hand out credits, set GPU prices and rules.</p>
         </div>
       </div>
       <div className="tabs" role="tablist" aria-label="Admin sections">
@@ -48,6 +57,9 @@ export default function Admin() {
       {tab === "overview" && <OverviewTab />}
       {tab === "nodes" && <NodesTab />}
       {tab === "people" && <PeopleTab />}
+      {tab === "departments" && <DepartmentsTab />}
+      {tab === "requests" && <RequestsTab />}
+      {tab === "prices" && <PricesTab />}
       {tab === "settings" && <SettingsTab />}
       {tab === "activity" && <ActivityTab />}
     </div>
@@ -122,6 +134,7 @@ function OverviewTab() {
 function NodesTab() {
   const nodes = usePoll(() => api.get<NodeInfo[]>("/api/admin/nodes"), 5000);
   const codes = usePoll(() => api.get<CodeInfo[]>("/api/admin/enrollment-codes"), 15000);
+  const depts = useDepartments();
   const [label, setLabel] = useState("");
   const [installMl, setInstallMl] = useState(true);
   const [noAdmin, setNoAdmin] = useState(false);
@@ -190,7 +203,7 @@ function NodesTab() {
         <div className="tablewrap">
           <table className="table table--nodes">
             <thead>
-              <tr><th>Lab PC</th><th>GPUs</th><th>Seen</th><th>Rate per GPU-hour</th><th>State</th><th>Outside users</th><th>Agent</th></tr>
+              <tr><th>Lab PC</th><th>GPUs</th><th>Seen</th><th>Price per GPU-hour</th><th>Who may use it</th><th>State</th><th>Outside users</th><th>Agent</th></tr>
             </thead>
             <tbody>
               {nodes.data.map((n) => (
@@ -204,13 +217,25 @@ function NodesTab() {
                   <td>{n.status === "online" ? "Online" : `Offline, last seen ${fmtAgo(n.last_seen)}`}</td>
                   <td>
                     <input
+                      key={`${n.id}-${n.rate}-${n.rate_mode}`}
                       className="input--small"
                       type="number"
                       min={0}
                       defaultValue={n.rate}
-                      aria-label={`Rate for ${n.name}`}
+                      aria-label={`Price for ${n.name}`}
                       onBlur={(e) => Number(e.target.value) !== n.rate && patch(n, { rate: Number(e.target.value) })}
                     />
+                    <span className="table__sub">
+                      {n.rate_mode === "manual"
+                        ? <>Fixed price. <button type="button" className="linkbtn" onClick={() => patch(n, { rate_mode: "auto" })}>Use the GPU price list</button></>
+                        : "From the GPU price list"}
+                    </span>
+                  </td>
+                  <td>
+                    <select value={n.department?.id ?? 0} aria-label={`Who may use ${n.name}`} onChange={(e) => patch(n, { department_id: Number(e.target.value) })}>
+                      <option value={0}>Everyone</option>
+                      {depts.data?.map((d) => <option key={d.id} value={d.id}>Only {d.code || d.name}</option>)}
+                    </select>
                   </td>
                   <td>
                     <select value={n.admin_state} aria-label={`State of ${n.name}`} onChange={(e) => patch(n, { admin_state: e.target.value })}>
@@ -244,6 +269,7 @@ function PeopleTab() {
   const [status, setStatus] = useState("");
   const [query, setQuery] = useState({ q: "", status: "" });
   const users = usePoll(() => api.get<Me[]>(`/api/admin/users?q=${encodeURIComponent(query.q)}&status=${query.status}`), 0, [query]);
+  const depts = useDepartments();
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -262,7 +288,7 @@ function PeopleTab() {
   };
 
   const adjust = async (u: Me) => {
-    const raw = window.prompt(`Add or remove credits for ${u.email}. Use a minus sign to remove.`, "100");
+    const raw = window.prompt(`Give credits to ${u.email} (new credits from the university). Use a minus sign to take credits away.`, "100");
     if (!raw) return;
     const amount = Number(raw);
     if (!Number.isInteger(amount) || amount === 0) return setError("Enter a whole number other than zero.");
@@ -296,7 +322,7 @@ function PeopleTab() {
       {users.data && users.data.length > 0 && (
         <div className="tablewrap">
           <table className="table">
-            <thead><tr><th>Person</th><th>Role</th><th>Account</th><th className="num">Balance</th><th>Credit line</th><th /></tr></thead>
+            <thead><tr><th>Person</th><th>Role</th><th>Department</th><th>Account</th><th className="num">Balance</th><th>Credit line</th><th /></tr></thead>
             <tbody>
               {users.data.map((u) => (
                 <tr key={u.id}>
@@ -308,6 +334,18 @@ function PeopleTab() {
                       <option value="external">Outside user</option>
                       <option value="admin">Admin</option>
                     </select>
+                  </td>
+                  <td>
+                    <select value={u.department?.id ?? 0} onChange={(e) => patch(u, { department_id: Number(e.target.value) })} aria-label={`Department of ${u.email}`}>
+                      <option value={0}>None</option>
+                      {depts.data?.map((d) => <option key={d.id} value={d.id}>{d.code || d.name}</option>)}
+                    </select>
+                    {u.department && (
+                      <label className="check check--small">
+                        <input type="checkbox" checked={u.is_manager} onChange={(e) => patch(u, { is_manager: e.target.checked })} />
+                        Manager
+                      </label>
+                    )}
                   </td>
                   <td>
                     <select value={u.status} onChange={(e) => patch(u, { status: e.target.value })} aria-label={`Account of ${u.email}`}>
@@ -322,7 +360,7 @@ function PeopleTab() {
                       onBlur={(e) => Number(e.target.value) !== u.credit_limit && patch(u, { credit_limit: Number(e.target.value) })} />
                   </td>
                   <td className="num">
-                    <button className="btn btn--ghost btn--small" onClick={() => adjust(u)}>Adjust credits</button>
+                    <button className="btn btn--ghost btn--small" onClick={() => adjust(u)}>Give credits</button>
                     {u.sign_in === "password" && (
                       <button className="btn btn--ghost btn--small"
                         onClick={() => window.confirm(`Reset the password of ${u.email}? They choose a new one with the invite key.`) && patch(u, { reset_password: true })}>
@@ -336,7 +374,237 @@ function PeopleTab() {
           </table>
         </div>
       )}
-      <p className="small muted">A credit line lets faculty or departments go below zero up to that amount.</p>
+      <p className="small muted">
+        A manager hands out their department's budget and answers its members' credit requests. A credit line lets someone go below zero up to that amount.
+      </p>
+    </>
+  );
+}
+
+/* ---------- departments --------------------------------------------------------------------------- */
+function DepartmentsTab() {
+  const list = usePoll(() => api.get<AdminDepts>("/api/admin/departments"), 15000);
+  const [name, setName] = useState("");
+  const [code, setCode] = useState("");
+  const [msg, setMsg] = useState<{ kind: "success" | "error"; text: string } | null>(null);
+
+  const run = async (fn: () => Promise<unknown>, ok: string) => {
+    setMsg(null);
+    try {
+      await fn();
+      setMsg({ kind: "success", text: ok });
+      list.reload();
+    } catch (e) {
+      setMsg({ kind: "error", text: errorText(e) });
+    }
+  };
+
+  const create = (e: FormEvent) => {
+    e.preventDefault();
+    run(() => api.post("/api/admin/departments", { name, code, share: 1 }), `Created ${name}.`).then(() => { setName(""); setCode(""); });
+  };
+
+  const budget = (id: number, deptName: string) => {
+    const raw = window.prompt(`Credits to add to the ${deptName} budget (a minus sign takes credits back):`, "1000");
+    if (!raw) return;
+    const amount = Number(raw);
+    if (!Number.isInteger(amount) || amount === 0) return setMsg({ kind: "error", text: "Enter a whole number other than zero." });
+    run(() => api.post(`/api/admin/departments/${id}/budget`, { amount }), `${amount > 0 ? "Added" : "Took back"} ${credits(Math.abs(amount))}.`);
+  };
+
+  const data = list.data;
+  return (
+    <>
+      <section className="section enroll">
+        <h2 className="section__title">Add a department</h2>
+        <form className="row row--end" onSubmit={create}>
+          <label className="field">
+            <span className="field__label">Name</span>
+            <input value={name} onChange={(e) => setName(e.target.value)} placeholder="For example: Computer Science" required maxLength={120} />
+          </label>
+          <label className="field">
+            <span className="field__label">Short code</span>
+            <input className="input--small" value={code} onChange={(e) => setCode(e.target.value)} placeholder="CS" maxLength={20} />
+          </label>
+          <button className="btn btn--primary">Add department</button>
+        </form>
+        <p className="small muted">
+          Then give it a budget, and make a teacher or the head of department its manager under People. People choose their department after they sign in.
+        </p>
+      </section>
+      {msg && <Notice kind={msg.kind}>{msg.text}</Notice>}
+      {list.error && <Notice kind="error">{list.error}</Notice>}
+      {data && data.departments.length === 0 && <Empty title="No departments yet." />}
+      {data && data.departments.length > 0 && (
+        <div className="tablewrap">
+          <table className="table">
+            <thead>
+              <tr><th>Department</th><th>Managers</th><th className="num">Members</th><th className="num">Budget</th><th>Share of the pool</th><th>Recent GPU use</th><th /></tr>
+            </thead>
+            <tbody>
+              {data.departments.map((d) => (
+                <tr key={d.id}>
+                  <td><Link to={`/department/${d.id}`}>{d.name}</Link><span className="table__sub">{d.code}{d.pcs ? `, ${d.pcs} own PC${d.pcs > 1 ? "s" : ""}` : ""}{d.pending_requests ? `, ${d.pending_requests} requests waiting` : ""}</span></td>
+                  <td>{d.managers.length ? d.managers.join(", ") : <span className="muted">None yet</span>}</td>
+                  <td className="num">{d.members}</td>
+                  <td className="num">{d.budget}</td>
+                  <td>
+                    <input key={`${d.id}-${d.share}`} className="input--small" type="number" min={0} max={1000} defaultValue={d.share} aria-label={`Share of ${d.name}`}
+                      onBlur={(e) => Number(e.target.value) !== d.share && run(() => api.patch(`/api/admin/departments/${d.id}`, { share: Number(e.target.value) }), "Share saved.")} />
+                    <span className="table__sub">{d.fairshare.share_pct ?? 0}% of the pool</span>
+                  </td>
+                  <td>
+                    {d.fairshare.usage_pct ?? 0}% <span className="table__sub">{d.fairshare.usage_gpu_hours ?? 0} GPU-hours (decayed), priority +{d.fairshare.bonus ?? 0}</span>
+                  </td>
+                  <td className="num">
+                    <button type="button" className="btn btn--ghost btn--small" onClick={() => budget(d.id, d.name)}>Add budget</button>
+                    {d.members === 0 && d.budget === 0 && (
+                      <button type="button" className="btn btn--ghost btn--small"
+                        onClick={() => window.confirm(`Delete ${d.name}?`) && run(() => api.del(`/api/admin/departments/${d.id}`), `Deleted ${d.name}.`)}>Delete</button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {data && (
+        <p className="small muted">
+          Fair share: when the pool is full, departments that used less than their share of GPU time recently go first
+          (people without a department: {data.no_department.members}, priority +{data.no_department.fairshare.bonus ?? 0}).
+          A share of 2 means twice the GPU time of a share of 1. Settings has how fast past use is forgotten.
+        </p>
+      )}
+    </>
+  );
+}
+
+/* ---------- credit requests and the audit ------------------------------------------------------------------ */
+function RequestsTab() {
+  const [report, setReport] = useState<AuditReport | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const check = async () => {
+    setError(null);
+    try {
+      setReport(await api.get<AuditReport>("/api/credits/audit"));
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
+  return (
+    <>
+      <p className="small">
+        Requests from people without a department, managers' own requests, and requests for department budgets come here.
+        You can also answer any member's request; credits you approve are new credits, not taken from a department budget.
+      </p>
+      <RequestReview />
+      <section className="section">
+        <h2 className="section__title">Check the credit books</h2>
+        <p className="small">Every balance must equal its history, every transfer must add up to zero, and every approved request must be paid exactly once.</p>
+        <button type="button" className="btn" onClick={check}>Run the check</button>
+        {error && <Notice kind="error">{error}</Notice>}
+        {report && (
+          <>
+            <ul className="checks">
+              {report.checks.map((c) => (
+                <li key={c.name} className={c.ok ? "checks__ok" : "checks__bad"}>
+                  <strong>{c.ok ? "OK" : "Problem"}</strong> {c.name}<span className="table__sub">{c.detail}</span>
+                </li>
+              ))}
+            </ul>
+            <p className="small muted">
+              People hold {credits(report.totals.people)}; department budgets hold {credits(report.totals.departments)}. Checked {fmtWhen(report.checked_at)}.
+            </p>
+          </>
+        )}
+      </section>
+    </>
+  );
+}
+
+/* ---------- GPU prices ---------------------------------------------------------------------------------------- */
+function PricesTab() {
+  const info = usePoll(() => api.get<PriceInfo>("/api/admin/prices"), 0);
+  const [rows, setRows] = useState<{ pattern: string; rate: number }[] | null>(null);
+  const [msg, setMsg] = useState<{ kind: "success" | "error"; text: string } | null>(null);
+  const list = rows ?? info.data?.prices.map((p) => ({ pattern: p.pattern, rate: p.rate })) ?? [];
+
+  const setRow = (i: number, row: { pattern: string; rate: number }) => setRows(list.map((r, j) => (j === i ? row : r)));
+  const fillSuggested = () => {
+    const have = new Set(list.map((r) => r.pattern.toLowerCase()));
+    const extra = (info.data?.models ?? []).filter((m) => !m.matched_by && !have.has(m.model.toLowerCase()))
+      .map((m) => ({ pattern: m.model, rate: m.suggested }));
+    setRows([...list, ...extra]);
+  };
+  const save = async (e: FormEvent) => {
+    e.preventDefault();
+    setMsg(null);
+    try {
+      const saved = await api.put<PriceInfo>("/api/admin/prices", list.filter((r) => r.pattern.trim()));
+      info.setData(saved);
+      setRows(null);
+      setMsg({ kind: "success", text: "Saved. Every PC that follows the price list now has its new price; bookings already made keep theirs." });
+    } catch (err) {
+      setMsg({ kind: "error", text: errorText(err) });
+    }
+  };
+
+  const d = info.data;
+  return (
+    <>
+      <p className="small">
+        A GPU costs the price of the first line whose text is part of its model name (the most specific line wins, so
+        "RTX 4090" beats "RTX"). GPUs not on the list cost {d?.default_rate ?? "the default"} credits per GPU-hour (Settings).
+        A booking costs price x GPUs x hours x the role's price %.
+      </p>
+      <form onSubmit={save} className="section">
+        <div className="tablewrap">
+          <table className="table">
+            <thead><tr><th>Model name contains</th><th>Credits per GPU-hour</th><th /></tr></thead>
+            <tbody>
+              {list.map((r, i) => (
+                <tr key={i}>
+                  <td><input value={r.pattern} onChange={(e) => setRow(i, { ...r, pattern: e.target.value })} placeholder="For example: RTX 3060" maxLength={100} aria-label="Model name contains" /></td>
+                  <td><input className="input--small" type="number" min={0} value={r.rate} onChange={(e) => setRow(i, { ...r, rate: Number(e.target.value) })} aria-label="Credits per GPU-hour" /></td>
+                  <td className="num"><button type="button" className="btn btn--ghost btn--small" onClick={() => setRows(list.filter((_, j) => j !== i))}>Remove</button></td>
+                </tr>
+              ))}
+              {list.length === 0 && <tr><td colSpan={3} className="muted">No prices yet: every GPU costs the default.</td></tr>}
+            </tbody>
+          </table>
+        </div>
+        <div className="actions">
+          <button type="button" className="btn btn--ghost" onClick={() => setRows([...list, { pattern: "", rate: d?.default_rate ?? 30 }])}>Add a line</button>
+          <button type="button" className="btn btn--ghost" onClick={fillSuggested} disabled={!d?.models.some((m) => !m.matched_by)}>Add suggested prices for unpriced models</button>
+          <button className="btn btn--primary">Save prices</button>
+        </div>
+        {msg && <Notice kind={msg.kind}>{msg.text}</Notice>}
+      </form>
+      <section className="section">
+        <h2 className="section__title">GPU models in the pool</h2>
+        {d && d.models.length === 0 && <Empty title="No GPUs have reported yet." />}
+        {d && d.models.length > 0 && (
+          <div className="tablewrap">
+            <table className="table">
+              <thead><tr><th>Model</th><th className="num">GPUs</th><th>Memory</th><th className="num">Price now</th><th>Priced by</th><th className="num">Suggested</th></tr></thead>
+              <tbody>
+                {d.models.map((m) => (
+                  <tr key={m.model}>
+                    <td>{m.model}<span className="table__sub">{m.example}</span></td>
+                    <td className="num">{m.gpus}</td>
+                    <td>{gb(m.memory_mb)}</td>
+                    <td className="num">{m.rate}</td>
+                    <td>{m.matched_by ? `"${m.matched_by}"` : <span className="muted">Default price</span>}</td>
+                    <td className="num">{m.suggested}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        <p className="small muted">Suggestions grow with GPU memory: more memory fits bigger models, so those GPUs are scarcer.</p>
+      </section>
     </>
   );
 }

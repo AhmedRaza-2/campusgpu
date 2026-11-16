@@ -1,0 +1,87 @@
+# CampusGPU user guide
+
+CampusGPU lends the university's GPUs, and members' own GPU computers, to anyone at the
+university through one website. This page says what each kind of user does, step by step.
+
+| You are | You can |
+|---|---|
+| A student or a teacher | Book a GPU; get credits from your department; share your own GPU computer |
+| A GPU owner (anyone sharing a computer) | Choose when it is shared and who may use it; earn credits |
+| A department manager (a teacher or head of department) | Hand out your department's credits; answer requests; see your department's GPU use |
+| An admin | Set up departments, managers, budgets, GPU prices and lab PCs; answer any request |
+
+## Credits and prices
+
+- Bookings are paid with credits. **Price = the GPU model's price per hour x GPUs x hours**
+  (for example an RTX 3060 at 20 credits per hour for 2 hours = 40 credits). Faculty and students
+  can have different price percentages (Admin > Settings).
+- You pay when the booking starts. **Unused 15-minute blocks come back** automatically when you
+  finish early. If a computer drops out, you get a refund.
+- Where credits come from:
+  - welcome credits when you join;
+  - credits from your department's manager (ask on *Credits*);
+  - new credits from an admin;
+  - earnings when other people use your shared computer.
+- When several GPUs are free, you get the **cheapest one that fits**. If you need a bigger GPU, pick the
+  model under *Book > More options*.
+- You only wait for GPUs **you can afford**. If no GPU that fits is affordable, the website tells
+  you the price and sends you to *Credits*.
+
+## Students and teachers
+
+1. **Sign in** with the invite link (first time) or your email and password.
+2. **Choose your department** in the bar at the top (once). Its manager can then give you credits,
+   and you can use lab PCs that are only for your department.
+3. **Use a GPU**:
+   - *Open JupyterLab* on the *GPU pool* page gives you a notebook in your browser within a minute.
+   - Or open *Book* and upload a `.py`, `.ipynb` or `.zip`. Choose "as soon as possible" or a
+     time, the number of GPUs and how long.
+   - *Use several GPUs at the same time?* lets you try several settings at once, or split your data
+     across several GPUs and get one merged result.
+4. **Watch it** under *My sessions*: live output, then *Download results*.
+5. **Need more credits?** *Credits > Ask for credits*: an amount and what it is for. Your request
+   goes to your department's managers, and to the admins. You see the answer on the same page.
+
+## GPU owners
+
+1. *Share a GPU > Make setup link*, then open the link on the computer with the GPU and run it once.
+2. Choose:
+   - **Sharing**: on, paused (running sessions finish, nothing new starts) or off;
+   - **When**: at any time, or only during set hours (for example 18:00 to 08:00);
+   - **Who may use it**: everyone at the university, or only your department.
+3. The price is set by the university for your GPU model. You earn a share of what people pay
+   (shown on the page). When you book your own computer through the website you pay the normal
+   price and earn nothing from it.
+
+## Department managers
+
+An admin makes you a manager of your department. You then have a *Department* page:
+
+- **Requests**: approve all of it, approve part of it, or decline with a note. Approved credits
+  come out of the department budget. You cannot approve your own requests; those go to the admins.
+- **Give every member credits**: for example 100 credits each for a course. Everyone gets it or,
+  if the budget is too small, nobody does.
+- **Members**: each person's balance, GPU-hours and credits spent in the last 30 days; give one
+  person credits; remove someone who is not in your department.
+- **Budget history**: every credit that came in or went out, and who did it.
+- **Fair share**: how much of the pool your department used recently compared with its share.
+  Departments that used less go first when the pool is full.
+- When the budget runs low: *Credits > Ask for credits > For the department budget*. This goes to
+  the admins.
+
+## Admins
+
+1. **Departments**: add them (name and short code), give each a budget, and set its share of
+   the pool (a share of 2 gets twice the GPU time of a share of 1 when everybody wants GPUs).
+2. **People**: put people in departments, tick *Manager* for the teacher or head who hands out
+   the department's credits, give credits directly, approve outside users, reset passwords.
+3. **GPU prices**: one line per model, for example "RTX 3060" = 20 and "RTX 4090" = 60. Use
+   *Add suggested prices* for the models in the pool. Every computer follows the list
+   automatically. To fix one PC's price, type it on *Lab PCs*.
+4. **Lab PCs**: add university computers with a setup link, take them out for maintenance, or
+   limit one to a department.
+5. **Credit requests**: answer requests from people without a department, managers' own
+   requests, and requests for department budgets. *Run the check* verifies the books: every
+   balance matches its history, every transfer adds up, every approved request was paid exactly once.
+6. **Settings**: welcome credits, price percentages, fair-share weight and memory, booking limits,
+   idle release.

@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import clock, events, settings_store
+from . import clock, events, prices, settings_store
 from .clock import iso
 from .models import LIVE, EnrollmentCode, Booking, Gpu, MetricSample, Node
 from .security import hash_token, new_token
@@ -120,6 +120,7 @@ def process_heartbeat(db: Session, node: Node, body: HeartbeatIn, now: datetime)
         if idx not in reported and g.healthy:
             g.healthy = False
             events.record(db, "node", f"Node '{node.name}': GPU {idx} stopped reporting", level="warn", node_id=node.id)
+    prices.refresh_node(db, node)  # the price follows the GPU model (admin price list)
 
     busy_index = {g.index for g in node.gpus if g.util >= settings_store.get_int(db, "idle_util_pct")}
     for rep in body.running:

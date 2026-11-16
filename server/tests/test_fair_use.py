@@ -96,14 +96,15 @@ def test_no_earnings_when_the_shared_pc_drops_out(app, client, ctx):
     assert earnings(ctx, owner.get("/api/me").json()["id"]) == 0
 
 
-def test_owner_edits_name_and_price_within_the_cap(app, client, ctx):
+def test_owner_edits_the_name_but_the_university_sets_the_price(app, client, ctx):
     owner = make_user(app, "editor@uni.edu")
     agent, _ = share(owner, client, ctx)
-    r = owner.patch(f"/api/share/nodes/{agent.node_id}", json={"name": "Gaming PC", "rate": 50})
-    assert r.status_code == 200 and r.json()["name"] == "Gaming PC" and r.json()["rate"] == 50
-    assert owner.patch(f"/api/share/nodes/{agent.node_id}", json={"rate": 100000}).status_code == 400
+    r = owner.patch(f"/api/share/nodes/{agent.node_id}", json={"name": "Gaming PC"})
+    assert r.status_code == 200 and r.json()["name"] == "Gaming PC" and r.json()["rate"] == 30
+    r = owner.patch(f"/api/share/nodes/{agent.node_id}", json={"rate": 5})     # owners cannot set prices
+    assert r.status_code == 400 and "GPU model" in r.json()["detail"]
     q = owner.post("/api/quote", json={"mode": "asap", "gpus": 1, "minutes": 60}).json()
-    assert q["price"] == 50
+    assert q["price"] == 30
 
 
 def test_pause_keeps_running_sessions_and_blocks_new_ones(app, client, ctx):

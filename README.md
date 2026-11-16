@@ -27,8 +27,13 @@ Semester project for Parallel & Distributed Computing. The plan we built against
   `nvidia-smi`) every 5 seconds and runs jobs as a non-admin Windows account, natively or in Docker.
 - **Booking**: run as soon as possible (priority queue with backfilling) or reserve a time up to a
   week ahead. Multi-GPU jobs get GPUs on the same PC. No GPU is ever given to two people at once.
-- **Credits**: price = PC rate x GPUs x hours x role factor (by default students 100 %, faculty 50 %). Unused
-  15-minute blocks are refunded automatically. Top-ups go through a mock payment gateway.
+- **Credits**: price = the GPU model's price x GPUs x hours x role factor (by default students
+  100 %, faculty 50 %). Unused 15-minute blocks are refunded automatically. People get welcome
+  credits, ask their department's manager for more, and earn credits by sharing their GPU.
+- **University structure**: departments with credit budgets and managers who approve requests and
+  give credits to a whole class; lab PCs or laptops limited to one department; fair share of GPU
+  time between departments; a credit audit that checks the books. Who does what:
+  [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
 - **Live jobs**: output streams to the browser, results come back as a zip, JupyterLab opens in the
   browser through the server (works from home, the lab PC stays unreachable from outside).
 - **Fault tolerance**: a lab PC that stops reporting is detected in about 20 s. Its jobs are failed
@@ -114,7 +119,7 @@ running jobs and a reservation. Jobs really run (on the CPU), so you see real ou
 ## Tests and measurements
 
 ```powershell
-cd server; python -m pytest -q; cd ..                # 140 tests: scheduler, bookings, money, sign-in, sharing, splits, re-runs
+cd server; python -m pytest -q; cd ..                # 160 tests: scheduler, bookings, money, sign-in, sharing, splits, re-runs, departments, credits
 python -m pytest tests_e2e -q -p no:cacheprovider     # 13 end-to-end tests: real server, agents, jobs, JupyterLab, splits, a crashed PC
 python tools/simulate.py --days 14 --load 0.7,1.0,1.2 # scheduling policies compared
 python tools/loadtest.py                              # 50 lab PCs, 25 users against a real server
@@ -135,7 +140,7 @@ no double bookings).
 | `tools/` | Scheduler simulator, load test, screenshot helper |
 | `scripts/` | Demo launcher and lab PC controls |
 | `deploy/` | Docker Compose + Caddy (HTTPS) for the cloud server, `deploy.cmd` to install or update it from Windows |
-| `docs/` | [Plan](docs/PLAN.md), [hosting](docs/HOSTING.md), [deployment](docs/DEPLOYMENT.md), [PDC concepts](docs/PDC_CONCEPTS.md), results |
+| `docs/` | [User guide](docs/USER_GUIDE.md), [plan](docs/PLAN.md), [hosting](docs/HOSTING.md), [deployment](docs/DEPLOYMENT.md), [PDC concepts](docs/PDC_CONCEPTS.md), results |
 
 ## Status and known limits
 

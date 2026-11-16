@@ -63,12 +63,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
 
 def _include_routers(app: FastAPI) -> None:
-    from . import (routes_admin, routes_agent, routes_auth, routes_bookings, routes_cluster, routes_join,
-                   routes_share, routes_wallet, tunnel)
+    from . import (routes_admin, routes_agent, routes_auth, routes_bookings, routes_cluster, routes_credits,
+                   routes_departments, routes_join, routes_share, routes_wallet, tunnel)
     app.include_router(routes_agent.router)
     app.include_router(routes_join.router)
     app.include_router(routes_share.router)
     app.include_router(routes_auth.router)
+    app.include_router(routes_departments.router)
+    app.include_router(routes_credits.router)
     app.include_router(routes_wallet.router)
     app.include_router(routes_cluster.router)
     app.include_router(routes_bookings.router)

@@ -1,9 +1,10 @@
 import { FormEvent, useEffect, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { api, errorText, PaymentIntent, WalletInfo } from "../api";
-import { useAuth } from "../App";
+import { api, errorText, MyCredits, PaymentIntent, WalletInfo } from "../api";
+import { ChooseDepartment, useAuth } from "../App";
 import { Empty, Notice } from "../components";
 import { credits, cx, fmtWhen, usePoll } from "../util";
+import { AskForCredits, RequestChip } from "./Requests";
 
 const KIND_LABEL: Record<string, string> = {
   topup: "Added credits",
@@ -12,6 +13,7 @@ const KIND_LABEL: Record<string, string> = {
   refund: "Refund",
   earning: "Earned from your shared GPU",
   adjust: "Adjusted by an admin",
+  grant: "Credits given to you",
 };
 
 export function Wallet() {
@@ -19,6 +21,7 @@ export function Wallet() {
   const navigate = useNavigate();
   const [params] = useSearchParams();
   const wallet = usePoll(() => api.get<WalletInfo>("/api/wallet"), 0);
+  const mine = usePoll(() => api.get<MyCredits>("/api/credits/mine"), 20000);
   const [amount, setAmount] = useState(250);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -43,7 +46,10 @@ export function Wallet() {
       <div className="page__head">
         <div>
           <h1 className="page__title">Credits</h1>
-          <p className="page__lead">Bookings are paid with credits. Unused time comes back automatically.</p>
+          <p className="page__lead">
+            Bookings are paid with credits: the price of the GPU model per hour, for the time you book. Unused time comes back
+            automatically. Need more? Ask your department's manager below.
+          </p>
         </div>
       </div>
       {paid && <Notice kind="success">{credits(Number(paid))} added to your balance.</Notice>}
@@ -54,10 +60,59 @@ export function Wallet() {
           <p className="wallet__label">Your balance</p>
           <p className="wallet__amount">{credits(w?.balance ?? me.balance)}</p>
           {w && w.available !== w.balance && <p className="small muted">{credits(w.available)} available. The rest is held for requests in the queue{w.credit_limit ? " or comes from your credit line" : ""}.</p>}
+          {me.department && (
+            <p className="small">
+              Department: <strong>{me.department.name}</strong>
+              {mine.data && (mine.data.managers.length > 0 ? `, managed by ${mine.data.managers.join(", ")}` : ". No manager yet, so requests go to the admins")}.
+            </p>
+          )}
+          <p className="small muted">
+            Ways to get credits: welcome credits when you join, credits from your department's manager, and earnings when you share your own GPU.
+          </p>
         </section>
 
+        {mine.data && (
+          <AskForCredits max={mine.data.max_request} maxDept={mine.data.max_department_request} isManager={mine.data.is_manager} deptName={mine.data.department?.name ?? null}
+            reviewers={mine.data.managers} onSent={mine.reload} />
+        )}
+      </div>
+
+      {!me.department && <section className="section"><ChooseDepartment /></section>}
+
+      {mine.data && mine.data.requests.length > 0 && (
+        <section className="section">
+          <h2 className="section__title">Your requests</h2>
+          <div className="tablewrap">
+            <table className="table">
+              <thead><tr><th>Asked</th><th className="num">Credits</th><th>For</th><th>Answer</th><th /></tr></thead>
+              <tbody>
+                {mine.data.requests.map((r) => (
+                  <tr key={r.id}>
+                    <td>{fmtWhen(r.created_at)}</td>
+                    <td className="num">{r.amount}</td>
+                    <td>{r.kind === "department" ? `${r.department?.name} budget` : "You"}<span className="table__sub">{r.reason}</span></td>
+                    <td>
+                      <RequestChip r={r} />
+                      {r.decided_by && <span className="table__sub">by {r.decided_by}{r.decision_note ? `: ${r.decision_note}` : ""}</span>}
+                    </td>
+                    <td className="num">
+                      {r.status === "pending" && (
+                        <button className="btn btn--ghost btn--small" onClick={async () => {
+                          try { await api.post(`/api/credits/requests/${r.id}/cancel`); } finally { mine.reload(); }
+                        }}>Cancel</button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      <details className="section">
+        <summary className="section__title">Buy credits (demo payment)</summary>
         <form className="wallet__topup" onSubmit={start}>
-          <h2 className="section__title">Add credits</h2>
           <div className="presets" role="group" aria-label="Amount">
             {[100, 250, 500, 1000].map((v) => (
               <button type="button" key={v} className={cx("preset", amount === v && "preset--on")} onClick={() => setAmount(v)} aria-pressed={amount === v}>
@@ -73,7 +128,7 @@ export function Wallet() {
           <button className="btn btn--primary" disabled={busy || me.status !== "active"}>{busy ? "Opening checkout" : `Add ${credits(amount)}`}</button>
           <p className="small muted">Payments use a demo gateway. No real money is charged.</p>
         </form>
-      </div>
+      </details>
 
       <section className="section">
         <h2 className="section__title">History</h2>

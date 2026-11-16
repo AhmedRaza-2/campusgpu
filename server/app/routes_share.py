@@ -4,7 +4,10 @@
     POST   /api/share/codes              setup link for a computer that will belong to me
     GET    /api/share/codes/{code}       has it joined yet?
     GET    /api/share/nodes              my computers, with live state and earnings
-    PATCH  /api/share/nodes/{id}         name, price, sharing on / paused / off, sharing hours
+    PATCH  /api/share/nodes/{id}         name, sharing on / paused / off, sharing hours, who may use it
+
+Prices are not set by owners: a PC costs what its GPU model costs on the university's price list
+(prices.py), and the owner earns `owner_share_pct` of what people pay.
 
 Sharing state maps onto the admin state the scheduler already understands:
     on      -> active        bookable
@@ -23,7 +26,7 @@ from . import clock, cluster, events, lifecycle, routes_join, scheduling, settin
 from .deps import DB, ActiveUser, Ctx
 from .models import LIVE, TERMINAL, Booking, EnrollmentCode, LedgerEntry, Node, User
 from .routes_cluster import gpu_states
-from .serializers import node_dict
+from .serializers import dept_brief, node_dict
 
 router = APIRouter(prefix="/api/share", tags=["share"])
 
@@ -41,8 +44,8 @@ def can_share(db, user: User) -> bool:
 @router.get("/info")
 def info(request: Request, user: ActiveUser, db: DB, ctx: Ctx):
     return {"can_share": can_share(db, user), "owner_share_pct": settings_store.get_int(db, "owner_share_pct"),
-            "max_rate": settings_store.get_int(db, "max_node_rate"),
             "default_rate": settings_store.get_int(db, "default_node_rate"),
+            "department": dept_brief(user.department),
             # how a shared PC gets the agent this server hands out (shown when a PC is out of date)
             **routes_join.update_links(routes_join.server_url(request, ctx.settings))}
 
@@ -114,10 +117,11 @@ class Hours(BaseModel):
 
 class NodeEdit(BaseModel):
     name: Optional[str] = None
-    rate: Optional[int] = None
+    rate: Optional[int] = None       # refused: prices follow the GPU model (kept to answer old clients clearly)
     sharing: Optional[Literal["on", "paused", "off"]] = None
     always: Optional[bool] = None    # True = share at any hour
     hours: Optional[Hours] = None    # only these hours every day
+    department_only: Optional[bool] = None  # True = only people of my department may use it
 
 
 @router.patch("/nodes/{node_id}")
@@ -132,11 +136,16 @@ def edit_node(node_id: int, body: NodeEdit, user: ActiveUser, db: DB, ctx: Ctx):
         if name != node.name and db.scalar(select(Node.id).where(Node.name == name)) is not None:
             raise HTTPException(409, "Another computer already has that name")
         node.name = name
-    if body.rate is not None:
-        top = settings_store.get_int(db, "max_node_rate")
-        if not 0 <= body.rate <= top:
-            raise HTTPException(400, f"The price must be between 0 and {top} credits per GPU-hour")
-        node.rate = body.rate  # existing bookings keep the price they were booked at
+    if body.rate is not None and body.rate != node.rate:
+        raise HTTPException(400, "Prices are set by the university for each GPU model. Ask an admin to change them.")
+    if body.department_only is not None:
+        if body.department_only:
+            if user.department_id is None:
+                raise HTTPException(400, "Choose your department first (on the Credits page)")
+            node.department = user.department
+        else:
+            node.department = None
+        # bookings already made stay; only new bookings are limited (like a price change)
     if body.always:
         node.share_start_min = node.share_end_min = None
     elif body.hours is not None:

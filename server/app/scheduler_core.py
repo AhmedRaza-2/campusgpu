@@ -12,6 +12,14 @@ then a policy chooses between nodes:
                   more free contiguous GPUs left on busy nodes' neighbours)
     pack          best fit: prefer the node that would be left with the fewest free GPUs, so
                   whole nodes stay free for large multi-GPU requests
+Before either policy, among nodes that can start equally early the cheapest one wins
+(cheapest fit: GPUs are priced by model, so a small job does not take a big, scarce GPU).
+
+Who may use what:
+    access        a node limited to one department only serves that department's members
+                  (and its owner, and admins)
+    budget        a request with `max_rate` only considers nodes up to that price, so a person
+                  waits for a GPU they can afford instead of one they cannot
 
 The queue uses EASY backfilling with priorities and aging (see order_queue / DB glue in
 scheduling.py): the head of the queue gets a "shadow" reservation so that smaller jobs may
@@ -71,6 +79,8 @@ class NodeView:
     admin_active: bool = True    # not in maintenance / disabled
     isolated: bool = False       # safe for outside users (docker)
     rate: int = 0                # credits per GPU-hour
+    department_id: Optional[int] = None  # only this department's members may use it
+    owner_id: Optional[int] = None
 
 
 @dataclass
@@ -87,6 +97,10 @@ class Request:
     now: Optional[datetime] = None            # reference time for the online / walk-in checks
     online_window: timedelta = timedelta(seconds=90)  # starts sooner than now+window need an online node
     walk_in_guard: timedelta = timedelta(0)   # starts sooner than now+guard avoid GPUs used by walk-ins
+    department_id: Optional[int] = None       # the requester's department (department-only nodes)
+    user_id: Optional[int] = None             # the requester (owners may always use their own node)
+    unrestricted: bool = False                # admins may use every node
+    max_rate: Optional[int] = None            # budget: only nodes up to this price per GPU-hour
 
 
 @dataclass
@@ -103,6 +117,16 @@ def _eligible(node: NodeView, req: Request) -> list[GpuView]:
             if g.healthy and g.memory_mb >= req.min_memory_mb and (not model or model in g.name.lower())]
 
 
+def allowed(node: NodeView, req: Request) -> bool:
+    """May this person use this node at all (department-only nodes)?"""
+    return (node.department_id is None or req.unrestricted or req.department_id == node.department_id
+            or (req.user_id is not None and req.user_id == node.owner_id))
+
+
+def affordable(node: NodeView, req: Request) -> bool:
+    return req.max_rate is None or node.rate <= req.max_rate
+
+
 def _node_option(node: NodeView, req: Request) -> Optional[tuple[datetime, list[GpuView]]]:
     """Earliest (start, free GPUs) on this node that satisfies the request, or None."""
     if not node.admin_active:
@@ -110,6 +134,8 @@ def _node_option(node: NodeView, req: Request) -> Optional[tuple[datetime, list[
     if req.node_id is not None and node.id != req.node_id:
         return None
     if req.need_isolation and not node.isolated:
+        return None
+    if not allowed(node, req) or not affordable(node, req):
         return None
     eligible = _eligible(node, req)
     if len(eligible) < req.gpus:
@@ -148,10 +174,11 @@ def find_placement(nodes: Iterable[NodeView], req: Request, strategy: str = "lea
         total = sum(g.busy_minutes(req.earliest, req.earliest + LOAD_HORIZON) for g in node.gpus)
         return total / max(1, len(node.gpus))
 
+    # earliest start first; then the cheapest node (cheapest fit); then the placement policy
     if strategy == "pack":
-        node, start, free = min(options, key=lambda o: (o[1], len(o[2]) - req.gpus, o[0].id))
+        node, start, free = min(options, key=lambda o: (o[1], o[0].rate, len(o[2]) - req.gpus, o[0].id))
     else:
-        node, start, free = min(options, key=lambda o: (o[1], node_load(o[0]), o[0].id))
+        node, start, free = min(options, key=lambda o: (o[1], o[0].rate, node_load(o[0]), o[0].id))
     end = start + req.duration
     if strategy == "pack":
         free = sorted(free, key=lambda g: (g.gap_after(end), g.index))
@@ -170,15 +197,26 @@ def commit(nodes: Iterable[NodeView], placement: Placement) -> None:
 
 
 def eligible_nodes(nodes: Iterable[NodeView], req: Request) -> list[NodeView]:
-    """Nodes that could EVER serve the request (ignoring current bookings and liveness)."""
+    """Nodes that could EVER serve the request (ignoring current bookings, liveness and price)."""
     return [n for n in nodes if n.admin_active and (req.node_id in (None, n.id))
-            and (not req.need_isolation or n.isolated) and len(_eligible(n, req)) >= req.gpus]
+            and (not req.need_isolation or n.isolated) and allowed(n, req) and len(_eligible(n, req)) >= req.gpus]
 
 
 def max_price_rate(nodes: Iterable[NodeView], req: Request) -> int:
-    """Highest node rate among nodes that could serve the request (for credit holds)."""
-    rates = [n.rate for n in eligible_nodes(nodes, req)]
+    """Highest node rate among nodes that could serve the request within its budget (for credit holds)."""
+    rates = [n.rate for n in eligible_nodes(nodes, req) if affordable(n, req)]
     return max(rates) if rates else 0
+
+
+def affordable_rate(available: int, gpus: int, minutes: int, pct: int) -> Optional[int]:
+    """The highest price per GPU-hour someone with `available` credits can pay for this booking.
+
+    price = ceil(rate x gpus x minutes x pct / 6000) <= available  <=>  rate <= available x 6000 / (gpus x minutes x pct)
+    None = no limit (the booking is free for this role, pct = 0)."""
+    denom = gpus * minutes * pct
+    if pct <= 0 or denom <= 0:
+        return None
+    return available * 6000 // denom
 
 
 # ---- queue ordering --------------------------------------------------------
@@ -187,16 +225,18 @@ class QueueItem:
     key: str
     role: str
     created_at: datetime
+    bonus: float = 0.0     # fair-share points of the requester's department (fairshare.py)
 
 
 def order_queue(items: list[QueueItem], now: datetime, policy: str = "priority", aging_per_min: float = 1.0) -> list[QueueItem]:
-    """priority: role weight + aging (waiting time) - ties by arrival.   fifo: arrival order only."""
+    """priority: role weight + fair-share bonus + aging (waiting time) - ties by arrival.
+    fifo: arrival order only."""
     if policy == "fifo":
         return sorted(items, key=lambda i: (i.created_at, i.key))
 
     def score(i: QueueItem) -> float:
         waited = max(0.0, (now - i.created_at).total_seconds() / 60.0)
-        return ROLE_PRIORITY.get(i.role, 0) + aging_per_min * waited
+        return ROLE_PRIORITY.get(i.role, 0) + i.bonus + aging_per_min * waited
 
     return sorted(items, key=lambda i: (-score(i), i.created_at, i.key))
 
@@ -207,6 +247,7 @@ class QueueEntry:
     role: str
     created_at: datetime
     req: Request           # earliest = now, non-exact
+    bonus: float = 0.0     # fair-share points
 
 
 def plan_queue(nodes: list[NodeView], entries: list[QueueEntry], now: datetime, policy: str = "priority",
@@ -224,7 +265,7 @@ def plan_queue(nodes: list[NodeView], entries: list[QueueEntry], now: datetime, 
     by_key = {e.key: e for e in entries}
     result: dict[str, tuple[Optional[Placement], bool]] = {}
     used = 0
-    ordered = order_queue([QueueItem(e.key, e.role, e.created_at) for e in entries], now, policy, aging_per_min)
+    ordered = order_queue([QueueItem(e.key, e.role, e.created_at, e.bonus) for e in entries], now, policy, aging_per_min)
     for position, item in enumerate(ordered):
         if position >= full_eta:
             pl = find_placement(nodes, replace(by_key[item.key].req, latest_start=now + immediate), strategy)

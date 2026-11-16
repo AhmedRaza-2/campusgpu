@@ -229,6 +229,64 @@ password sign-in, shards and update detection, and all earlier tests still pass.
 **Done when:** a real agent can be stopped in the middle of a split job and the merged result
 still has every item exactly once; all earlier tests still pass.
 
+### Phase 12 - University-ready: departments, managers, credits, prices by GPU model, fair share  `[x]`
+
+Who does what after this phase:
+
+| Person | Can |
+|---|---|
+| Student / faculty | Book GPUs; gets welcome credits; asks for more credits; shares a PC |
+| GPU owner (anyone sharing a PC) | Shares with the whole university or only their department; earns a share of what users pay |
+| Department manager (e.g. a teacher or head of department) | Hands out the department's credit budget: approves members' requests, gives credits to one member or the whole class; sees the department's GPU use |
+| Admin | Everything: departments and managers, department budgets, any credit request, GPU prices, lab PCs |
+
+**12a. Departments and managers** `[x]`
+- Departments (name, code, credit budget, fair-share weight). People pick their department once
+  after signing in; admins can move them. Admins make people managers of their department.
+- Manager page *Department*: members and their GPU use, budget, requests, budget history.
+
+**12b. Credits: requests, budgets, approvals** `[x]`
+- Welcome credits stay. Anyone can ask for more credits with a reason. Members' requests go to their
+  department's managers (paid from the department budget) and to admins (new credits).
+  Managers ask admins to top up the department budget. Nobody approves their own request.
+- Approving is exactly-once: a compare-and-set on the request status plus the budget transfer in
+  one transaction, so two reviewers clicking at the same moment pay once.
+- A manager can give every member N credits at once (all or nothing).
+- Every movement is in a ledger (people and departments). An admin *credit audit* checks that every
+  balance equals its ledger, every transfer nets to zero, and every approved request was paid once.
+
+**12c. Prices by GPU model** `[x]`
+- Admin price list: GPU model -> credits per GPU-hour (e.g. RTX 3060 = 20, RTX 4090 = 60), with
+  suggested prices from the GPU memory. A PC's price follows its GPU model automatically; an admin
+  can still set a fixed price for one PC. Owners no longer set prices.
+- Price = model price x GPUs x hours x role multiplier; unused time is refunded as before.
+- Cheapest-fit placement: when several GPUs could start at the same time, the cheapest one is
+  used, so big GPUs stay free for jobs that need them.
+- Budget-aware placement: a request only waits for GPUs the person can afford.
+
+**12d. Department-only PCs** `[x]`
+- A lab PC or a shared laptop can be limited to one department; the scheduler simply does not
+  place other people's jobs there (owners and admins can always use it).
+
+**12e. Fair share between departments** `[x]`
+- Each department has a share of the pool. GPU time a department used recently (decaying with a
+  half-life, default 7 days) lowers its queue priority, as in Slurm's fair-share factor
+  F = 2^(-usage/share). Departments that used less than their share go first when the pool is full.
+
+**12f. Screens** `[x]`
+- First sign-in: choose your department. *Credits*: ask for credits, see your requests.
+  *Department* (managers). Admin: Departments, Credit requests + audit, GPU prices; department and
+  manager on People; price and department on Lab PCs. *Share a GPU*: who may use it, price shown by
+  model. *Book*: price per GPU model.
+
+**12g. Docs and demo** `[x]`
+- `docs/USER_GUIDE.md` (each kind of user, step by step); PDC concepts map extended; demo seed
+  with departments, managers and prices.
+
+**Done when:** tests cover every rule above (including two reviewers approving the same request at
+the same moment), all earlier tests pass, the screens are checked at desktop and phone width, and
+the hosted site runs the new version.
+
 ## 6. Risks & how we handle them
 
 | Risk | Handling |
@@ -249,6 +307,15 @@ still has every item exactly once; all earlier tests still pass.
 ## 8. Outcome (built and tested)
 
 All phases are built. Evidence:
+
+- Phase 12 (2026-11-16): 160 server tests (20 new in `test_university.py`) and 13 end-to-end
+  tests pass. The new tests cover department choice and managers, requests paid from the department
+  budget or by admins, nobody approving their own request, five reviewers approving the same request
+  at once (paid exactly once), concurrent grants that never overdraw a budget, all-or-nothing class
+  grants, the credit audit catching a tampered balance, prices following the GPU model, cheapest-fit
+  and budget-aware placement, department-only PCs, and fair share reordering a full queue. Every new
+  screen was checked at desktop and phone width with a seeded university. Found while building: a
+  manager's department budget request was held to the personal limit (fixed: 25 times larger).
 
 - Phase 11 (2026-11-15): 140 server tests and 13 end-to-end tests pass. The new end-to-end test
   stops a real agent in the middle of its part; the part re-runs on another PC and all 8 items

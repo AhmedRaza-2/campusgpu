@@ -14,7 +14,20 @@ def user_dict(u: User) -> dict:
         "status": u.status, "balance": u.balance, "credit_limit": u.credit_limit,
         "is_internal": u.is_internal, "created_at": iso(u.created_at), "last_login_at": iso(u.last_login_at),
         "sign_in": "google" if u.password_hash == "!google" else "password" if u.password_hash else "",
+        "department": dept_brief(u.department),
+        "is_manager": bool(u.is_manager) and u.department_id is not None,
     }
+
+
+def dept_brief(d) -> Optional[dict]:
+    return {"id": d.id, "name": d.name, "code": d.code} if d is not None else None
+
+
+def may_use(n: Node, viewer: Optional[User]) -> bool:
+    """Department-only PCs: members of that department, the owner and admins."""
+    if n.department_id is None or viewer is None:
+        return True
+    return viewer.role == "admin" or viewer.department_id == n.department_id or n.owner_id == viewer.id
 
 
 def gpu_dict(g: Gpu, state: str = "free", busy_until: Optional[datetime] = None) -> dict:
@@ -26,7 +39,7 @@ def gpu_dict(g: Gpu, state: str = "free", busy_until: Optional[datetime] = None)
 
 
 def node_dict(n: Node, gpu_states: Optional[dict[int, tuple[str, Optional[datetime]]]] = None,
-              tunnel_connected: bool = False, admin: bool = False) -> dict:
+              tunnel_connected: bool = False, admin: bool = False, viewer: Optional[User] = None) -> dict:
     from . import clock
     from .scheduling import shared_now
     gpu_states = gpu_states or {}
@@ -50,6 +63,7 @@ def node_dict(n: Node, gpu_states: Optional[dict[int, tuple[str, Optional[dateti
         "free_gpus": sum(1 for g in gpus if g["state"] == "free"),
         "owner_name": (n.owner.name or n.owner.email.split("@")[0]) if n.owner else None,
         "share_start_min": n.share_start_min, "share_end_min": n.share_end_min, "shared_now": open_now,
+        "rate_mode": n.rate_mode or "auto", "department": dept_brief(n.department), "usable": may_use(n, viewer),
     }
     if admin:
         from .agent_build import is_outdated

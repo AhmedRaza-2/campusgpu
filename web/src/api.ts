@@ -15,7 +15,11 @@ export interface Me {
   created_at?: string;
   last_login_at?: string | null;
   sign_in?: "google" | "password" | "";
+  department: DeptBrief | null;
+  is_manager: boolean;
 }
+
+export interface DeptBrief { id: number; name: string; code: string }
 
 export interface AuthConfig {
   app_name: string;
@@ -64,6 +68,9 @@ export interface NodeInfo {
   share_start_min: number | null;
   share_end_min: number | null;
   shared_now: boolean;
+  rate_mode: "auto" | "manual";       // auto = the price of its GPU model
+  department: DeptBrief | null;       // only this department may use it
+  usable: boolean;                    // may I book it?
   hostname?: string;
   os?: string;
   agent_version?: string;
@@ -168,8 +175,8 @@ export interface SharedNode extends NodeInfo {
 export interface ShareInfo {
   can_share: boolean;
   owner_share_pct: number;
-  max_rate: number;
   default_rate: number;
+  department: DeptBrief | null;
   update_command: string;
   update_file_url: string;
 }
@@ -232,6 +239,79 @@ export interface WalletInfo {
   credit_limit: number;
   ledger: LedgerRow[];
   limits: { min: number; max: number };
+}
+
+/** "Please give me (or my department) more credits." */
+export interface CreditRequest {
+  id: string;
+  kind: "user" | "department";
+  amount: number;
+  reason: string;
+  status: "pending" | "approved" | "rejected" | "cancelled";
+  granted: number;
+  paid_from: "" | "department" | "university";
+  created_at: string;
+  decided_at: string | null;
+  decision_note: string;
+  decided_by: string | null;
+  user: { id: number; name: string; email: string; role: Role; balance: number };
+  department: DeptBrief | null;
+}
+
+export interface MyCredits {
+  requests: CreditRequest[];
+  department: DeptBrief | null;
+  managers: string[];
+  is_manager: boolean;
+  max_request: number;
+  max_department_request: number;
+}
+
+export interface FairShare {
+  usage_gpu_hours: number;
+  usage_pct: number;
+  share: number;
+  share_pct: number;
+  factor: number;
+  bonus: number;
+}
+
+export interface DeptMember extends Me { gpu_hours: number; sessions: number; spent: number }
+
+export interface DeptPage {
+  department: DeptBrief & { budget: number; share: number };
+  fairshare: Partial<FairShare>;
+  members: DeptMember[];
+  managers: { id: number; name: string; email: string }[];
+  totals: { members: number; gpu_hours_30d: number; spent_30d: number; granted_30d: number; pending_requests: number };
+  pcs: { id: number; name: string; status: string; rate: number; gpus: string[]; owner_name: string | null }[];
+  history: { id: number; amount: number; kind: string; note: string; balance_after: number; who: string | null; by: string | null; created_at: string }[];
+}
+
+export interface AdminDept extends DeptBrief {
+  budget: number;
+  share: number;
+  members: number;
+  pcs: number;
+  managers: string[];
+  pending_requests: number;
+  fairshare: Partial<FairShare>;
+}
+
+export interface AdminDepts { departments: AdminDept[]; no_department: { members: number; fairshare: Partial<FairShare> } }
+
+export interface PriceInfo {
+  prices: { id: number; pattern: string; rate: number }[];
+  default_rate: number;
+  models: { model: string; example: string; memory_mb: number; gpus: number; rate: number; matched_by: string | null; suggested: number }[];
+}
+
+export interface AuditReport {
+  ok: boolean;
+  checks: { name: string; ok: boolean; detail: string }[];
+  totals: { people: number; departments: number };
+  by_kind: Record<string, number>;
+  checked_at: string;
 }
 
 export interface PaymentIntent {
@@ -318,6 +398,7 @@ export const api = {
   post: <T>(path: string, body: unknown = {}) => request<T>("POST", path, body),
   patch: <T>(path: string, body: unknown) => request<T>("PATCH", path, body),
   put: <T>(path: string, body: unknown) => request<T>("PUT", path, body),
+  del: <T>(path: string) => request<T>("DELETE", path),
 };
 
 export function errorText(e: unknown): string {

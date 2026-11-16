@@ -32,7 +32,7 @@ export function UpdateBox({ info }: { info: { update_command: string; update_fil
 
 function SharedPc({ node, info, onSaved }: { node: SharedNode; info: ShareInfo; onSaved: () => void }) {
   const [name, setName] = useState(node.name);
-  const [rate, setRate] = useState(node.rate);
+  const [deptOnly, setDeptOnly] = useState(node.department !== null);
   const [sharing, setSharing] = useState(node.sharing);
   const [always, setAlways] = useState(node.share_start_min === null);
   const [from, setFrom] = useState(toHHMM(toLocal(node.share_start_min ?? 18 * 60)));
@@ -46,7 +46,7 @@ function SharedPc({ node, info, onSaved }: { node: SharedNode; info: ShareInfo; 
         !window.confirm(`${node.running_now} session(s) are running on this computer. Stop them now? Their unused time is refunded.`)) return;
     setBusy(true);
     setMsg(null);
-    const body: Record<string, unknown> = { name, rate, sharing };
+    const body: Record<string, unknown> = { name, sharing, department_only: deptOnly };
     if (always) body.always = true;
     else body.hours = { start_min: toUtc(fromHHMM(from)), end_min: toUtc(fromHHMM(to)) };
     try {
@@ -120,16 +120,34 @@ function SharedPc({ node, info, onSaved }: { node: SharedNode; info: ShareInfo; 
             </div>
           )}
         </fieldset>
+        <fieldset className="group">
+          <legend className="group__title">Who may use it</legend>
+          <div className="choice choice--inline">
+            <label className={cx("choice__opt", !deptOnly && "choice__opt--on")}>
+              <input type="radio" name={`who-${node.id}`} checked={!deptOnly} onChange={() => setDeptOnly(false)} />
+              <span className="choice__name">Everyone at the university</span>
+              <span className="choice__hint">More bookings, so you earn more.</span>
+            </label>
+            <label className={cx("choice__opt", deptOnly && "choice__opt--on", !info.department && "choice__opt--off")}>
+              <input type="radio" name={`who-${node.id}`} checked={deptOnly} disabled={!info.department} onChange={() => setDeptOnly(true)} />
+              <span className="choice__name">Only {info.department ? info.department.name : "my department"}</span>
+              <span className="choice__hint">{info.department ? "Other departments cannot book it." : "Choose your department on the Credits page first."}</span>
+            </label>
+          </div>
+        </fieldset>
         <div className="row">
           <label className="field">
             <span className="field__label">Name</span>
             <input value={name} onChange={(e) => setName(e.target.value)} maxLength={80} required />
           </label>
-          <label className="field">
-            <span className="field__label">Price per GPU-hour</span>
-            <input type="number" min={0} max={info.max_rate} value={rate} onChange={(e) => setRate(Number(e.target.value))} required />
-            <span className="field__hint">You get {info.owner_share_pct}% of what people pay. Up to {info.max_rate} credits.</span>
-          </label>
+          <div className="field">
+            <span className="field__label">Price</span>
+            <p className="field__value">{node.rate} credits per GPU-hour</p>
+            <span className="field__hint">
+              Set by the university for this GPU model. You earn {info.owner_share_pct}% of what people pay, about{" "}
+              {Math.floor((node.rate * info.owner_share_pct) / 100)} credits for every hour your GPU is booked.
+            </span>
+          </div>
         </div>
         {msg && <Notice kind={msg.kind}>{msg.text}</Notice>}
         <button className="btn btn--primary" disabled={busy}>{busy ? "Saving" : "Save changes"}</button>

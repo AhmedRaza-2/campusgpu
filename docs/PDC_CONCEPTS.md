@@ -27,6 +27,13 @@ Useful for the report and the viva.
 | 18 | Fairness, admission control, reclaiming idle resources | Open-booking limit; unused sessions are released | `scheduling.validate`; `controller.reclaim_idle` | `test_idle_session_is_warned_then_released_with_refund` |
 | 19 | Atomic transactions on shared money | Credits never spent twice; owner paid exactly once | `ledger.post`; `lifecycle.pay_owner` | `test_owner_earns_a_share_of_what_was_really_paid` |
 | 20 | Scalability, measured | 50 PCs / 151 GPUs on one small server | `tools/loadtest.py` | [results/load_test.md](results/load_test.md) |
+| 21 | Fair-share scheduling between departments (Slurm-style, decayed usage) | When the pool is full, the department that used less recently goes first | `fairshare.standings`, `fairshare.bonuses`; `scheduler_core.order_queue` (`bonus`) | `test_department_that_used_less_goes_first_when_the_pool_is_full`, `test_fairshare_factor_and_decay` |
+| 22 | Exactly-once under concurrency (compare-and-set) | Five reviewers click Approve at once: paid once | `credits._claim` (`UPDATE ... WHERE status = 'pending'`), `credits.decide` | `test_many_reviewers_approving_at_once_pay_exactly_once`, `test_compare_and_set_refuses_a_stale_approval` |
+| 23 | Atomic transfers, all-or-nothing batches | Department budget to a member, or to the whole class, never half done | `credits.transfer`, `credits.grant_all`, `credits.dept_post` (conditional `UPDATE`) | `test_concurrent_grants_never_overdraw_the_budget`, `test_give_every_member_credits_is_all_or_nothing`, `test_budget_too_small_keeps_the_request_pending` |
+| 24 | Consistency checking (double-entry invariants) | Admin > Credit requests > *Run the check* | `credits.audit` | `test_admin_gives_credits_directly_and_the_audit_catches_tampering` |
+| 25 | Heterogeneous resources: price by GPU model, cheapest fit | A small job gets the RTX 3060, the 4090 stays free for big ones | `prices.py`; `scheduler_core.find_placement` (rate in the sort key) | `test_cheapest_gpu_that_fits_is_used_first`, `test_pc_price_follows_its_gpu_model` |
+| 26 | Budget-aware placement | You wait for a GPU you can afford, not one you cannot | `scheduler_core.affordable_rate`, `Request.max_rate`; `scheduling.budget_cap` | `test_people_wait_for_a_gpu_they_can_afford` |
+| 27 | Resource partitioning by organisation | A lab PC or laptop only for one department | `scheduler_core.allowed`; `Node.department_id` | `test_department_only_pc_serves_only_that_department` |
 
 ## 1. Architecture: master and workers
 
@@ -259,7 +266,75 @@ a third PC: 1.4x speed-up, 70 % efficiency, 4 s of wasted GPU time.
   one real agent in the middle of its part and checks that all 8 items appear exactly once in the
   merged result.
 
-## 13. Viva demo in five minutes
+## 13. A university: departments, credits and fair share
+
+The pool is a shared resource of a whole university, so it needs the university's structure:
+departments with managers and budgets, and rules for sharing GPU time between departments.
+
+**Fair share between departments.** Each department has a share (weight) of the pool. Its recent
+usage is the GPU-hours its members used, decayed exponentially with a half-life (default one week:
+an hour used a week ago counts half). As in Slurm's classic fair-share factor:
+
+    U = department's part of all recent usage,  S = department's part of all shares
+    F = 2 ^ (-U / S)        (1 = used nothing, 0.5 = used exactly its share, less = used more)
+
+The queue adds `fairshare_weight x F` priority points (default 20) to the role weight and aging.
+Fair share never refuses anybody: it only orders the queue, and aging still guarantees that every
+request starts eventually. Departments that used less than their share go first when the pool is
+full. The test fills the only GPU with one department's 4-hour job, then queues two requests
+from that department and one from another department last. When the GPU frees, the other
+department's request starts first. With the weight set to 0 the same scenario is first come,
+first served (`test_without_fair_share_the_queue_is_first_come_first_served`).
+
+- Code: `server/app/fairshare.py`; `scheduler_core.order_queue` (the bonus); `scheduling.schedule_queue`.
+
+**Exactly-once approval (compare-and-set).** A credit request can be decided by several people:
+any manager of the department, or any admin. The decision is an optimistic conditional update:
+
+    UPDATE credit_requests SET status = 'approved', ... WHERE id = :id AND status = 'pending'
+
+Only one of any number of concurrent updates matches a row; the others change nothing and are
+answered "already approved". The payment happens in the same transaction, so a request is paid
+exactly once. If the department budget is too small, the whole transaction rolls back and the
+request stays pending. The test sends five approvals for one request from five threads at the
+same moment: one 200 and four 409s, and the balance rises once. A second test gives a reviewer a
+stale copy of the request (still "pending" in memory after someone else declined it): the
+conditional update finds no pending row and nothing is paid.
+
+**Atomic transfers and batches.** A department budget never goes below zero:
+`UPDATE departments SET budget = budget - x WHERE id = :id AND budget - x >= 0`. Six managers
+giving 30 credits each from a 100-credit budget at the same moment: three succeed and three are
+refused; the budget ends at 10, never below zero. "Give every member N credits" takes the whole
+amount in one conditional update first, then credits everyone, so either the whole class gets it
+or nobody does.
+
+**Consistency checking.** Every balance change is a ledger row: people in `ledger`, departments
+in `dept_ledger`. A transfer writes one row on each side with the same reference. *Run the check*
+(`credits.audit`) verifies the invariants:
+
+- every balance equals the sum of its ledger;
+- every department budget equals the sum of its ledger;
+- every transfer nets to zero;
+- every approved request was paid exactly once, and no other request was paid at all.
+
+The test edits a balance behind the ledger's back and the check names the account.
+
+**Heterogeneous GPUs.** A GPU costs what its model costs on the admin's price list ("RTX 3060" =
+20, "RTX 4090" = 60; the most specific match wins; suggestions grow with GPU memory). PCs follow
+the list automatically (`prices.refresh_node` on every heartbeat and on every price change).
+
+- **Cheapest fit:** among GPUs that can start equally early, the cheapest one wins
+  (`find_placement` sorts by start time, then price, then the load policy). Big GPUs stay free
+  for jobs that need them, the way best-fit keeps large blocks free.
+- **Budget-aware placement:** an as-soon-as-possible request carries `max_rate`, the highest price
+  the person could pay. It only waits for GPUs up to that price, instead of being placed on an
+  expensive free GPU and then failing for lack of credits.
+
+**Partitioning by organisation.** A PC limited to a department (`Node.department_id`) is simply not
+eligible for other people's requests (`scheduler_core.allowed`), so the same placement, queue and
+failover code respects it everywhere: owners and admins can always use it.
+
+## 14. Viva demo in five minutes
 
 1. `python scripts/demo.py --fresh --seed`, then open http://localhost:8000 as `admin@uni.edu`. The
    GPU pool shows three lab PCs with live load, and the LED strip in the header shows every GPU.
@@ -269,5 +344,8 @@ a third PC: 1.4x speed-up, 70 % efficiency, 4 s of wasted GPU time.
    *Lab PC went offline* with a refund, then reservations moved.
 5. `python scripts/labpc.py start cs-lab1-pc02`: back online.
 6. Show `tools/simulate.py` output: backfilling versus strict FIFO.
-7. Split a job into 2 parts on two PCs and close one agent mid-run. The part re-runs on another PC,
+7. Credits: as a student ask for 300 credits; as the department's manager approve 250. Open
+   Admin > Credit requests > *Run the check*: every check is OK. Then run
+   `pytest tests/test_university.py -k "exactly_once or overdraw"` to show the five-way race.
+8. Split a job into 2 parts on two PCs and close one agent mid-run. The part re-runs on another PC,
    the download still has every item once, and the group page shows the speed-up and the wasted time.

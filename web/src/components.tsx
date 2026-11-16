@@ -100,6 +100,11 @@ export function Chassis({ node, onPick, extra }: { node: NodeInfo; onPick?: (g: 
         <span className="chassis__status">{status}</span>
         <span className="chassis__rate">{node.rate} credits per GPU-hour</span>
         {node.owner_name && <span className="chassis__owner">Shared by {node.owner_name}</span>}
+        {node.department && (
+          <span className={cx("chassis__dept", node.usable === false && "chassis__dept--closed")}>
+            {node.usable === false ? `Only for ${node.department.name}` : `${node.department.code || node.department.name} only`}
+          </span>
+        )}
       </header>
       <div className="chassis__slots">
         {node.gpus.length === 0 ? <p className="muted">No GPUs reported yet.</p> : node.gpus.map((g) => <GpuSlot key={g.id} gpu={g} onPick={onPick} />)}

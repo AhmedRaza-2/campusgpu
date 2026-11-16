@@ -96,7 +96,24 @@ def seed(url: str) -> None:
         return c
 
     ayesha, bilal, dr_khan = user("ayesha@uni.edu"), user("bilal@uni.edu"), user("dr.khan@uni.edu")
-    user("admin@uni.edu")
+    admin = user("admin@uni.edu")
+    # the university: two departments with budgets, a manager each, people in them, prices by GPU model
+    depts = {}
+    for name, code, budget in (("Computer Science", "CS", 5000), ("Electrical Engineering", "EE", 2000)):
+        d = admin.post("/api/admin/departments", json={"name": name, "code": code, "share": 1}).json()
+        if "id" in d:
+            depts[code] = d["id"]
+            admin.post(f"/api/admin/departments/{d['id']}/budget", json={"amount": budget, "note": "Semester budget"})
+    if depts:
+        hina = user("hina@uni.edu")
+        for client, code in ((ayesha, "CS"), (bilal, "CS"), (dr_khan, "CS"), (hina, "EE")):
+            client.patch("/api/me", json={"department_id": depts[code]})
+        admin.patch(f"/api/admin/users/{dr_khan.get('/api/me').json()['id']}", json={"is_manager": True})
+        bilal.post("/api/credits/requests", json={"amount": 300, "reason": "BERT experiments for my thesis"})
+        hina.post("/api/credits/requests", json={"amount": 200, "reason": "Signal processing assignment"})
+        print("  seeded departments CS (manager dr.khan@uni.edu) and EE, with two credit requests waiting")
+    admin.put("/api/admin/prices", json=[{"pattern": "RTX 3060", "rate": 20}, {"pattern": "RTX 3090", "rate": 45},
+                                         {"pattern": "RTX 4090", "rate": 60}])
     jobs = [
         (ayesha, {"title": "ResNet-50 fine-tuning", "gpus": "2", "minutes": "180"}),
         (dr_khan, {"title": "Protein folding baseline", "gpus": "2", "minutes": "240"}),

@@ -53,7 +53,8 @@ def overview(user: CurrentUser, db: DB, ctx: Ctx):
     now = clock.now()
     states = gpu_states(db, now)
     hub = ctx.tunnel
-    nodes = [node_dict(n, states, tunnel_connected=bool(hub and hub.connected(n.id)), admin=user.role == "admin")
+    nodes = [node_dict(n, states, tunnel_connected=bool(hub and hub.connected(n.id)), admin=user.role == "admin",
+                       viewer=user)
              for n in db.scalars(select(Node).order_by(Node.name))]
     queue = db.scalar(select(func.count()).select_from(Booking).where(Booking.status == "queued")) or 0
     return {"nodes": nodes, "totals": totals(nodes), "queue_length": queue, "server_time": iso(now)}

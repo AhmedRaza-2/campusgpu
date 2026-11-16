@@ -9,18 +9,18 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Optional
 
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
-from . import clock, events, ledger, lifecycle, pricing, settings_store
+from . import clock, events, fairshare, ledger, lifecycle, pricing, settings_store
 from .config import Settings
 from .models import LIVE, OCCUPYING, OPEN, Booking, Gpu, Node, User, new_id
-from .scheduler_core import (GpuView, NodeView, QueueEntry, Request, ROLE_PRIORITY, commit, eligible_nodes,
-                             find_placement, max_price_rate, plan_queue)
+from .scheduler_core import (GpuView, NodeView, QueueEntry, Request, ROLE_PRIORITY, affordable, affordable_rate,
+                             commit, eligible_nodes, find_placement, max_price_rate, plan_queue)
 from .security import new_token
 
 SLOT_MIN = 15
@@ -135,7 +135,8 @@ def build_view(db: Session, now: datetime, exclude: frozenset | set = frozenset(
         gv = [GpuView(g.id, n.id, g.index, g.name, g.memory_mb, list(busy.get(g.id, [])) + closed, g.healthy,
                       g.unmanaged_busy) for g in n.gpus]
         views.append(NodeView(n.id, n.name, gv, online=n.online, admin_active=n.admin_state == "active",
-                              isolated=n.allow_external, rate=n.rate))
+                              isolated=n.allow_external, rate=n.rate, department_id=n.department_id,
+                              owner_id=n.owner_id))
     return views
 
 
@@ -151,12 +152,34 @@ def _spec(p) -> tuple[int, int, int, str, Optional[int]]:
 
 
 def _request(p, role: str, settings: Settings, earliest: datetime, now: datetime, *, exact: bool = False,
-             latest_start: Optional[datetime] = None, guard: bool = False) -> Request:
+             latest_start: Optional[datetime] = None, guard: bool = False, user: Optional[User] = None,
+             max_rate: Optional[int] = None) -> Request:
     gpus, minutes, mem, model, node_id = _spec(p)
+    if max_rate is None and isinstance(p, Booking):
+        max_rate = p.max_rate  # a queued request only waits for GPUs it could afford when it asked
     return Request(
         gpus=gpus, duration=timedelta(minutes=minutes), earliest=earliest, exact=exact, min_memory_mb=mem,
         model_substr=model, node_id=node_id, need_isolation=need_isolation(settings, role),
-        latest_start=latest_start, now=now, walk_in_guard=WALK_IN_GUARD if guard else timedelta(0))
+        latest_start=latest_start, now=now, walk_in_guard=WALK_IN_GUARD if guard else timedelta(0),
+        department_id=user.department_id if user else None, user_id=user.id if user else None,
+        unrestricted=bool(user and user.role == "admin"), max_rate=max_rate)
+
+
+def budget_cap(db: Session, user: User, p, pct: int) -> Optional[int]:
+    """Highest price per GPU-hour this person can afford for this booking right now."""
+    gpus, minutes, *_ = _spec(p)
+    return affordable_rate(ledger.available(db, user), gpus, minutes, pct)
+
+
+def _too_expensive(db: Session, user: User, p, nodes: list[NodeView], probe: Request, pct: int) -> BookingError:
+    """Some GPU could serve the request, but none the person can afford."""
+    gpus, minutes, *_ = _spec(p)
+    cheapest = min(n.rate for n in eligible_nodes(nodes, probe))
+    needed = pricing.compute_price(cheapest, gpus, minutes, pct)
+    have = ledger.available(db, user)
+    return BookingError(402, f"Not enough credits: the cheapest GPU that fits costs {needed} credits for this "
+                             f"booking and you have {have}. Ask for credits on the Credits page.",
+                        {"needed": needed, "available": have})
 
 
 # ---- validation -------------------------------------------------------------
@@ -201,28 +224,37 @@ def quote(db: Session, settings: Settings, user: User, p: BookingParams, now: Op
     pct = pricing.multiplier_pct(db, user.role)
     out: dict = {"ok": False, "price": 0, "message": "", "start_at": None, "end_at": None, "node": None,
                  "starts_now": False, "queued": False, "multiplier_pct": pct}
-    probe = _request(p, user.role, settings, now, now)
+    probe = _request(p, user.role, settings, now, now, user=user)
     if not eligible_nodes(nodes, probe):
         out["message"] = "No node can serve this request (too many GPUs, memory, or an unavailable model/node)"
         return out
+    cap = budget_cap(db, user, p, pct)
+    capped = replace(probe, max_rate=cap)
+    if not any(affordable(n, capped) for n in eligible_nodes(nodes, probe)):
+        err = _too_expensive(db, user, p, nodes, probe, pct)
+        out.update(message=err.message, **err.extra)
+        return out
     if p.mode == "reserve":
-        pl = find_placement(nodes, _request(p, user.role, settings, p.start_at, now, exact=True), strategy)
+        pl = find_placement(nodes, _request(p, user.role, settings, p.start_at, now, exact=True, user=user,
+                                            max_rate=cap), strategy)
         if pl is None:
-            alt = find_placement(nodes, _request(p, user.role, settings, p.start_at, now), strategy)
+            alt = find_placement(nodes, _request(p, user.role, settings, p.start_at, now, user=user, max_rate=cap),
+                                 strategy)
             out["message"] = "That time is not available"
             if alt:
                 out["suggestion"] = {"start_at": clock.iso(alt.start), "node": _node_name(nodes, alt.node_id)}
             return out
     else:
-        pl, starts_now = _plan_for_new(db, settings, user, p, nodes, now, strategy)
+        pl, starts_now = _plan_for_new(db, settings, user, p, nodes, now, strategy, cap)
+        hold = pricing.compute_price(max_price_rate(nodes, capped), p.gpus, p.minutes, pct)
         if pl is None:
             out.update(ok=True, queued=True, message="All matching GPUs are busy - you will join the queue",
-                       price=pricing.compute_price(max_price_rate(nodes, probe), p.gpus, p.minutes, pct))
+                       price=hold)
             return out
         if not starts_now:
             out.update(ok=True, queued=True, start_at=clock.iso(pl.start), end_at=clock.iso(pl.end),
                        node=_node_name(nodes, pl.node_id), gpu_ids=pl.gpu_ids, message="Estimated start (queue)",
-                       price=pricing.compute_price(max_price_rate(nodes, probe), p.gpus, p.minutes, pct))
+                       price=hold)
             return out
     rate = next(n.rate for n in nodes if n.id == pl.node_id)
     out.update(ok=True, price=pricing.compute_price(rate, p.gpus, p.minutes, pct), rate=rate,
@@ -233,17 +265,24 @@ def quote(db: Session, settings: Settings, user: User, p: BookingParams, now: Op
 
 
 def _plan_for_new(db: Session, settings: Settings, user: User, p: BookingParams, nodes: list[NodeView],
-                  now: datetime, strategy: str):
+                  now: datetime, strategy: str, cap: Optional[int] = None):
     """Where would a NEW as-soon-as-possible request land, given everybody already waiting?"""
-    entries = _queue_entries(db, settings, now)
-    entries.append(QueueEntry("__new__", user.role, now, _request(p, user.role, settings, now, now, guard=True)))
+    bonus = fairshare.bonuses(db, now)
+    entries = _queue_entries(db, settings, now, bonus)
+    entries.append(QueueEntry("__new__", user.role, now,
+                              _request(p, user.role, settings, now, now, guard=True, user=user, max_rate=cap),
+                              bonus.get(user.department_id, 0.0)))
     plan = plan_queue(nodes, entries, now, settings_store.get(db, "queue_policy"),
                       float(settings_store.get(db, "queue_aging_per_min") or 0), strategy, SHADOW_RESERVATIONS, IMMEDIATE)
     return plan["__new__"]
 
 
-def _queue_entries(db: Session, settings: Settings, now: datetime) -> list[QueueEntry]:
-    return [QueueEntry(b.id, b.user.role, b.created_at, _request(b, b.user.role, settings, now, now, guard=True))
+def _queue_entries(db: Session, settings: Settings, now: datetime,
+                   bonus: Optional[dict] = None) -> list[QueueEntry]:
+    bonus = fairshare.bonuses(db, now) if bonus is None else bonus
+    return [QueueEntry(b.id, b.user.role, b.created_at,
+                       _request(b, b.user.role, settings, now, now, guard=True, user=b.user),
+                       bonus.get(b.user.department_id, 0.0))
             for b in db.scalars(select(Booking).where(Booking.status == "queued"))]
 
 
@@ -265,25 +304,34 @@ def create_booking(db: Session, settings: Settings, user: User, p: BookingParams
     nodes = build_view(db, now)
     strategy = settings_store.get(db, "scheduler_strategy")
     pct = pricing.multiplier_pct(db, user.role)
-    probe = _request(p, user.role, settings, now, now)
+    probe = _request(p, user.role, settings, now, now, user=user)
     if not eligible_nodes(nodes, probe):
         raise BookingError(409, "No node can serve this request (too many GPUs, memory, or an unavailable model/node)")
+    # Budget-aware placement: only GPUs this person can pay for are considered at all.
+    cap = budget_cap(db, user, p, pct)
+    capped = replace(probe, max_rate=cap)
+    if not any(affordable(n, capped) for n in eligible_nodes(nodes, probe)):
+        raise _too_expensive(db, user, p, nodes, probe, pct)
 
     if p.mode == "reserve":
-        pl = find_placement(nodes, _request(p, user.role, settings, p.start_at, now, exact=True), strategy)
+        pl = find_placement(nodes, _request(p, user.role, settings, p.start_at, now, exact=True, user=user,
+                                            max_rate=cap), strategy)
         if pl is None:
-            alt = find_placement(nodes, _request(p, user.role, settings, p.start_at, now), strategy)
+            alt = find_placement(nodes, _request(p, user.role, settings, p.start_at, now, user=user, max_rate=cap),
+                                 strategy)
             extra = {"suggestion": {"start_at": clock.iso(alt.start), "node": _node_name(nodes, alt.node_id)}} if alt else {}
             raise BookingError(409, "That time slot is no longer available", extra)
         return _materialize(db, user, p, pl, pct, nodes)
 
     # "as soon as possible": every request joins the queue, then the planner decides (priority, aging,
-    # backfilling) - so a newcomer can never barge in front of people who are already waiting.
-    hold = pricing.compute_price(max_price_rate(nodes, probe), p.gpus, p.minutes, pct)
+    # backfilling, fair share) - so a newcomer can never barge in front of people who are already waiting.
+    top = max_price_rate(nodes, capped)
+    hold = pricing.compute_price(top, p.gpus, p.minutes, pct)
     if ledger.available(db, user) < hold:
         raise BookingError(402, "Not enough credits", {"needed": hold, "available": ledger.available(db, user)})
     b = _new_booking(user, p, status="queued")
     b.price_hold = hold
+    b.max_rate = top if cap is not None else None  # the hold covers any GPU up to this price
     db.add(b)
     db.flush()
     events.record(db, "job", f"'{b.title}' requested by {user.email}", booking_id=b.id, user_id=user.id)
@@ -342,7 +390,10 @@ def schedule_queue(db: Session, settings: Settings, now: datetime) -> int:
         return 0
     nodes = build_view(db, now)
     by_id = {b.id: b for b in live}
-    entries = [QueueEntry(b.id, b.user.role, b.created_at, _request(b, b.user.role, settings, now, now, guard=True))
+    bonus = fairshare.bonuses(db, now)
+    entries = [QueueEntry(b.id, b.user.role, b.created_at,
+                          _request(b, b.user.role, settings, now, now, guard=True, user=b.user),
+                          bonus.get(b.user.department_id, 0.0))
                for b in live]
     plan = plan_queue(nodes, entries, now, settings_store.get(db, "queue_policy"),
                       float(settings_store.get(db, "queue_aging_per_min") or 0),
@@ -393,7 +444,8 @@ def migrate_reservations(db: Session, settings: Settings, node: Node, now: datet
         nodes = [n for n in build_view(db, now, exclude={b.id}) if n.id != node.id]
         start = max(b.start_at, now)
         end_len = timedelta(minutes=b.duration_min)
-        req = _request(b, b.user.role, settings, start, now, exact=True)
+        # already paid: may move to any GPU the person is allowed to use, whatever its price
+        req = replace(_request(b, b.user.role, settings, start, now, exact=True, user=b.user), max_rate=None)
         pl = find_placement(nodes, req, strategy)
         if pl is None:
             continue

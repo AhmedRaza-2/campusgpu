@@ -38,10 +38,74 @@ class User(Base):
     last_login_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
     # Public site sign-in: "scrypt$<salt>$<hash>", or "!google" (signs in with Google only), or None.
     password_hash: Mapped[Optional[str]] = mapped_column(String(200), nullable=True, default=None)
+    # University structure: the department a person belongs to, and whether they manage it
+    # (hand out its credit budget, review its members' credit requests).
+    department_id: Mapped[Optional[int]] = mapped_column(ForeignKey("departments.id"), nullable=True, index=True)
+    is_manager: Mapped[bool] = mapped_column(Boolean, default=False)
+
+    department: Mapped[Optional["Department"]] = relationship(lazy="joined", foreign_keys=[department_id])
 
     @property
     def is_internal(self) -> bool:
         return self.role != "external"
+
+    def manages(self, department_id: Optional[int]) -> bool:
+        return bool(self.is_manager) and department_id is not None and self.department_id == department_id
+
+
+class Department(Base):
+    """A part of the university with its own credit budget and its own share of the GPU pool."""
+    __tablename__ = "departments"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    name: Mapped[str] = mapped_column(String(120), unique=True)
+    code: Mapped[str] = mapped_column(String(20), default="")
+    budget: Mapped[int] = mapped_column(Integer, default=0)   # credits its managers can hand out
+    share: Mapped[int] = mapped_column(Integer, default=1)    # fair-share weight of GPU time
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=clock.now)
+
+
+class DeptLedgerEntry(Base):
+    """Every change of a department budget (the department side of the double-entry books)."""
+    __tablename__ = "dept_ledger"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    department_id: Mapped[int] = mapped_column(ForeignKey("departments.id"), index=True)
+    amount: Mapped[int] = mapped_column(Integer)              # +allocated / -handed out
+    kind: Mapped[str] = mapped_column(String(20))             # allocate | grant | adjust
+    user_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)   # who received it (grant)
+    actor_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # who did it
+    ref: Mapped[str] = mapped_column(String(100), default="", index=True)
+    note: Mapped[str] = mapped_column(String(300), default="")
+    balance_after: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=clock.now)
+
+
+class CreditRequest(Base):
+    """'Please give me (or my department) more credits', reviewed by a manager or an admin."""
+    __tablename__ = "credit_requests"
+    id: Mapped[str] = mapped_column(String(20), primary_key=True, default=lambda: new_id("cr"))
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
+    department_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, index=True)
+    kind: Mapped[str] = mapped_column(String(20), default="user")       # user | department
+    amount: Mapped[int] = mapped_column(Integer)
+    reason: Mapped[str] = mapped_column(String(500), default="")
+    status: Mapped[str] = mapped_column(String(20), default="pending", index=True)  # pending|approved|rejected|cancelled
+    granted: Mapped[int] = mapped_column(Integer, default=0)
+    paid_from: Mapped[str] = mapped_column(String(20), default="")      # department | university
+    decided_by: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    decided_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
+    decision_note: Mapped[str] = mapped_column(String(300), default="")
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=clock.now)
+
+    user: Mapped["User"] = relationship(lazy="joined", foreign_keys=[user_id])
+
+
+class GpuPrice(Base):
+    """Admin price list: a GPU whose model name contains `pattern` costs `rate` credits per GPU-hour."""
+    __tablename__ = "gpu_prices"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    pattern: Mapped[str] = mapped_column(String(100), unique=True)
+    rate: Mapped[int] = mapped_column(Integer)
+    created_at: Mapped[datetime] = mapped_column(UTCDateTime, default=clock.now)
 
 
 class Node(Base):
@@ -71,10 +135,15 @@ class Node(Base):
     # wrap past midnight (start > end, e.g. 18:00-08:00).
     share_start_min: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     share_end_min: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    # Price: "auto" follows the GPU price list (by model), "manual" keeps an admin's fixed `rate`.
+    rate_mode: Mapped[str] = mapped_column(String(10), default="auto")
+    # Only members of this department may use the PC (None = everyone at the university).
+    department_id: Mapped[Optional[int]] = mapped_column(ForeignKey("departments.id"), nullable=True)
 
     gpus: Mapped[list["Gpu"]] = relationship(back_populates="node", order_by="Gpu.index",
                                              cascade="all, delete-orphan", lazy="selectin")
     owner: Mapped[Optional["User"]] = relationship(lazy="joined", foreign_keys=[owner_id])
+    department: Mapped[Optional["Department"]] = relationship(lazy="joined", foreign_keys=[department_id])
 
     @property
     def status(self) -> str:
@@ -173,6 +242,9 @@ class Booking(Base):
     last_active_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True) # GPU last seen busy
     idle_release_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)  # set once warned
     # Re-execution of a group part lost to a PC/network failure (parallel.retry_lost_parts).
+    # Budget-aware placement: an as-soon-as-possible request only waits for GPUs up to this price
+    # (credits per GPU-hour) - what the person could afford when asking. None = any price.
+    max_rate: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     attempt: Mapped[int] = mapped_column(Integer, default=1)
     retry_of: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)    # the attempt this one re-runs
     retried_by: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)  # None = newest; "" = gave up

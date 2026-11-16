@@ -108,10 +108,17 @@ export default function Book() {
     return () => window.clearInterval(t);
   }, []);
 
+  // GPU models I may use, with their price range (credits per GPU-hour)
   const models = useMemo(() => {
-    const names = new Set<string>();
-    overview?.nodes.forEach((n) => n.gpus.forEach((g) => names.add(shortGpuName(g.name))));
-    return [...names].sort();
+    const rates = new Map<string, number[]>();
+    overview?.nodes.filter((n) => n.usable !== false).forEach((n) => n.gpus.forEach((g) => {
+      const key = shortGpuName(g.name);
+      rates.set(key, [...(rates.get(key) ?? []), n.rate]);
+    }));
+    return [...rates.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([name, r]) => {
+      const lo = Math.min(...r), hi = Math.max(...r);
+      return { name, price: lo === hi ? `${lo}` : `${lo} to ${hi}` };
+    });
   }, [overview]);
 
   useEffect(() => {
@@ -360,14 +367,16 @@ export default function Book() {
                 <span className="field__label">GPU model</span>
                 <select value={model} onChange={(e) => setModel(e.target.value)}>
                   <option value="">Any</option>
-                  {models.map((m) => <option key={m} value={m}>{m}</option>)}
+                  {models.map((m) => <option key={m.name} value={m.name}>{m.name}, {m.price} credits per hour</option>)}
                 </select>
               </label>
               <label className="field">
                 <span className="field__label">Lab PC</span>
                 <select value={nodeId} onChange={(e) => setNodeId(e.target.value)}>
                   <option value="">Any free lab PC</option>
-                  {overview?.nodes.map((n) => <option key={n.id} value={n.id}>{n.name}{n.lab ? ` (${n.lab})` : ""}</option>)}
+                  {overview?.nodes.filter((n) => n.usable !== false).map((n) => (
+                    <option key={n.id} value={n.id}>{n.name}{n.lab ? ` (${n.lab})` : ""}, {n.rate} credits per GPU-hour</option>
+                  ))}
                 </select>
               </label>
             </div>

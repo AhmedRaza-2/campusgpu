@@ -8,10 +8,11 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel
 from sqlalchemy import func, select
 
-from . import accounts, clock, cluster, events, ledger, lifecycle, routes_join, scheduling, settings_store
+from . import accounts, clock, cluster, events, ledger, lifecycle, prices, routes_join, scheduling, settings_store
 from .clock import iso
 from .deps import DB, AdminUser, Ctx
-from .models import (OCCUPYING, TERMINAL, Booking, EnrollmentCode, Event, Gpu, LedgerEntry, MetricSample, Node, User)
+from .models import (OCCUPYING, TERMINAL, Booking, Department, EnrollmentCode, Event, Gpu, GpuPrice, LedgerEntry,
+                     MetricSample, Node, User)
 from .routes_cluster import gpu_states
 from .serializers import booking_dict, node_dict, user_dict
 
@@ -30,10 +31,12 @@ def list_nodes(admin: AdminUser, db: DB, ctx: Ctx):
 class NodePatch(BaseModel):
     name: Optional[str] = None
     lab: Optional[str] = None
-    rate: Optional[int] = None
+    rate: Optional[int] = None          # a fixed price for this PC (rate_mode becomes "manual")
+    rate_mode: Optional[str] = None     # "auto" = follow the GPU price list again
     admin_state: Optional[str] = None
     allow_external: Optional[bool] = None
     notes: Optional[str] = None
+    department_id: Optional[int] = None  # only this department may use it; 0 = everyone
 
 
 @router.patch("/nodes/{node_id}")
@@ -53,7 +56,17 @@ def patch_node(node_id: int, body: NodePatch, admin: AdminUser, db: DB):
     if body.rate is not None:
         if not 0 <= body.rate <= 100000:
             raise HTTPException(400, "Rate must be between 0 and 100000")
-        node.rate = body.rate
+        node.rate, node.rate_mode = body.rate, "manual"
+    if body.rate_mode is not None:
+        if body.rate_mode not in ("auto", "manual"):
+            raise HTTPException(400, "rate_mode must be auto or manual")
+        node.rate_mode = body.rate_mode
+        prices.refresh_node(db, node)
+    if body.department_id is not None:
+        dept = db.get(Department, body.department_id) if body.department_id else None
+        if body.department_id and dept is None:
+            raise HTTPException(404, "Department not found")
+        node.department = dept
     if body.admin_state is not None:
         if body.admin_state not in ("active", "maintenance", "disabled"):
             raise HTTPException(400, "State must be active, maintenance or disabled")
@@ -99,12 +112,16 @@ def list_codes(admin: AdminUser, db: DB):
 
 # ---- users ----------------------------------------------------------------------------
 @router.get("/users")
-def list_users(admin: AdminUser, db: DB, q: str = "", status: str = ""):
+def list_users(admin: AdminUser, db: DB, q: str = "", status: str = "", department: int = -1):
     stmt = select(User).order_by(User.created_at.desc()).limit(500)
     if q:
         stmt = stmt.where(User.email.contains(q.lower()) | User.name.contains(q))
     if status:
         stmt = stmt.where(User.status == status)
+    if department == 0:
+        stmt = stmt.where(User.department_id.is_(None))
+    elif department > 0:
+        stmt = stmt.where(User.department_id == department)
     return [user_dict(u) for u in db.scalars(stmt)]
 
 
@@ -113,6 +130,8 @@ class UserPatch(BaseModel):
     status: Optional[str] = None
     credit_limit: Optional[int] = None
     reset_password: bool = False  # public site: the user chooses a new one with the invite key
+    department_id: Optional[int] = None  # move to this department; 0 = no department
+    is_manager: Optional[bool] = None    # manager of their department
 
 
 @router.patch("/users/{user_id}")
@@ -141,6 +160,24 @@ def patch_user(user_id: int, body: UserPatch, admin: AdminUser, db: DB):
     if body.reset_password and user.password_hash:
         user.password_hash = None
         events.record(db, "user", f"Admin {admin.email} reset the password of {user.email}", user_id=user.id)
+    if body.department_id is not None:
+        new = None if body.department_id == 0 else body.department_id
+        if new is not None and db.get(Department, new) is None:
+            raise HTTPException(404, "Department not found")
+        if new != user.department_id:
+            user.department_id, user.is_manager = new, False  # a manager of the old department is not one of the new
+            db.flush()
+            db.refresh(user)
+            events.record(db, "user", f"Admin moved {user.email} to "
+                                      f"{user.department.name if user.department else 'no department'}", user_id=user.id)
+    if body.is_manager is not None:
+        if body.is_manager and user.department_id is None:
+            raise HTTPException(400, "Put the person in a department first")
+        if bool(user.is_manager) != body.is_manager:
+            user.is_manager = body.is_manager
+            events.record(db, "user", f"Admin {'made' if body.is_manager else 'removed'} {user.email} "
+                                      f"{'a manager of' if body.is_manager else 'as manager of'} "
+                                      f"{user.department.name if user.department else 'their department'}", user_id=user.id)
     return user_dict(user)
 
 
@@ -157,7 +194,10 @@ def adjust_credits(user_id: int, body: CreditsIn, admin: AdminUser, db: DB):
     if body.amount == 0 or abs(body.amount) > 1_000_000:
         raise HTTPException(400, "Enter a non-zero amount")
     try:
-        ledger.post(db, user.id, body.amount, "adjust", note=body.note or f"Adjusted by {admin.email}", enforce=False)
+        if body.amount > 0:   # new credits from the university, shown to the person as a grant
+            ledger.post(db, user.id, body.amount, "grant", ref=f"admin_{admin.id}", note=body.note or f"From {admin.email}")
+        else:
+            ledger.post(db, user.id, body.amount, "adjust", note=body.note or f"Adjusted by {admin.email}", enforce=False)
     except ledger.InsufficientCredits:
         raise HTTPException(409, "Not enough credits")
     events.record(db, "user", f"Admin {admin.email} adjusted {user.email} by {body.amount:+d} credits", user_id=user.id)
@@ -169,6 +209,61 @@ def user_ledger(user_id: int, admin: AdminUser, db: DB):
     rows = db.scalars(select(LedgerEntry).where(LedgerEntry.user_id == user_id).order_by(LedgerEntry.id.desc()).limit(100))
     return [{"id": e.id, "amount": e.amount, "kind": e.kind, "note": e.note, "balance_after": e.balance_after,
              "booking_id": e.booking_id, "created_at": iso(e.created_at)} for e in rows]
+
+
+# ---- GPU prices -----------------------------------------------------------------------------
+@router.get("/prices")
+def get_prices(admin: AdminUser, db: DB):
+    """The price list, plus every GPU model in the pool with the price it gets and a suggestion."""
+    default = settings_store.get_int(db, "default_node_rate")
+    plist = prices.load(db)
+    rows = db.scalars(select(GpuPrice).order_by(GpuPrice.pattern)).all()
+    shown = {r.pattern.strip().lower(): r.pattern for r in rows}   # show the pattern as the admin typed it
+    models: dict[str, dict] = {}
+    for g in db.scalars(select(Gpu)):
+        key = prices.model_key(g.name)
+        m = models.setdefault(key, {"model": key, "example": g.name, "memory_mb": 0, "gpus": 0})
+        m["gpus"] += 1
+        m["memory_mb"] = max(m["memory_mb"], g.memory_mb or 0)
+    for m in models.values():
+        hit = prices.match(plist, m["example"])
+        m.update(rate=hit[1] if hit else default, matched_by=shown.get(hit[0], hit[0]) if hit else None,
+                 suggested=prices.suggest(m["memory_mb"], default))
+    return {"prices": [{"id": r.id, "pattern": r.pattern, "rate": r.rate} for r in rows], "default_rate": default,
+            "models": sorted(models.values(), key=lambda m: m["model"])}
+
+
+class PriceRow(BaseModel):
+    pattern: str
+    rate: int
+
+
+@router.put("/prices")
+def put_prices(body: list[PriceRow], admin: AdminUser, db: DB):
+    """Replace the whole price list; every PC in 'auto' mode is re-priced at once
+    (bookings already made keep their price)."""
+    seen: set[str] = set()
+    clean = []
+    for row in body:
+        pattern = row.pattern.strip()[:100]
+        if not pattern:
+            continue
+        if pattern.lower() in seen:
+            raise HTTPException(400, f"'{pattern}' is on the list twice")
+        if not 0 <= row.rate <= 100000:
+            raise HTTPException(400, "Prices must be between 0 and 100000 credits per GPU-hour")
+        seen.add(pattern.lower())
+        clean.append((pattern, row.rate))
+    for old in db.scalars(select(GpuPrice)).all():
+        db.delete(old)
+    db.flush()
+    for pattern, rate in clean:
+        db.add(GpuPrice(pattern=pattern, rate=rate, created_at=clock.now()))
+    db.flush()
+    prices.refresh_all(db)
+    events.record(db, "admin", f"{admin.email} changed the GPU prices: " +
+                  (", ".join(f"{p} = {r}" for p, r in clean) or "none (every GPU costs the default)"), user_id=admin.id)
+    return get_prices(admin, db)
 
 
 # ---- settings -----------------------------------------------------------------------------

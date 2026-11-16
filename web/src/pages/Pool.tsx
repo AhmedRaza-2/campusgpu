@@ -142,7 +142,7 @@ export default function Pool() {
           <section key={lab} className="lab" aria-label={lab}>
             <h2 className="section__title">{lab}</h2>
             <div className="lab__grid">
-              {nodes.map((n) => <Chassis key={n.id} node={n} onPick={me.status === "active" ? pick : undefined} />)}
+              {nodes.map((n) => <Chassis key={n.id} node={n} onPick={me.status === "active" && n.usable !== false ? pick : undefined} />)}
             </div>
           </section>
         ))
