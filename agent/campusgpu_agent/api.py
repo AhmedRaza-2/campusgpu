@@ -68,6 +68,23 @@ class ServerClient:
                     fh.write(chunk)
         return dest
 
+    def upload_checkpoint(self, booking_id: str, path: Path) -> dict:
+        with path.open("rb") as fh:
+            r = self.http.put(f"/api/agent/bookings/{booking_id}/checkpoint", content=fh,
+                              headers={"Content-Type": "application/zip"}, timeout=httpx.Timeout(300, connect=10))
+        return _check(r).json()
+
+    def download_checkpoint(self, booking_id: str, dest: Path) -> Optional[Path]:
+        with self.http.stream("GET", f"/api/agent/bookings/{booking_id}/checkpoint") as r:
+            if r.status_code == 404:
+                return None
+            _check_stream(r)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with dest.open("wb") as fh:
+                for chunk in r.iter_bytes(1 << 20):
+                    fh.write(chunk)
+        return dest
+
     def upload_artifacts(self, booking_id: str, path: Path) -> dict:
         with path.open("rb") as fh:
             r = self.http.put(f"/api/agent/bookings/{booking_id}/artifacts", content=fh,

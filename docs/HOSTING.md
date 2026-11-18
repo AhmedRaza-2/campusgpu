@@ -51,7 +51,6 @@ The first run takes 5 to 10 minutes. It ends with:
 
 ```
   Website      : https://campusgpu-ahmed.eastus.cloudapp.azure.com
-  Invite link  : https://campusgpu-ahmed.eastus.cloudapp.azure.com/?key=3f9c2a71b0d4
   Admins       : you@gmail.com
 ```
 
@@ -60,10 +59,13 @@ Without `-Domain` it uses a free name made from the IP address, for example
 
 ## 3. First steps on the website
 
-1. Open the **invite link** and create your account with the admin email. You are the lab admin.
-2. Send the invite link to the people you want to let in. Each person creates an account with it
-   once, then signs in with email and password. Nobody can sign in as someone else. A forgotten
-   password: Admin > People > **Reset password**.
+1. Open the website, press **Request access** and use the admin email. Addresses on the admin
+   list are let in at once: you are the lab admin.
+2. Share the website link. Nobody can sign themselves up: each person presses **Request access**
+   (name, email, password, department, what it is for) and waits. You approve or decline them under
+   **Admin > People > Waiting for approval**; approved people get the welcome credits and sign in
+   with their email and password. A forgotten password: Admin > People > **Reset password**, then
+   the person sends a new request, which you approve again.
 3. Share GPUs: on each computer with a GPU, open the website and go to **Share a GPU** >
    **Make setup link**. Then run the downloaded file on that computer. For lab PCs, a lab admin
    uses Admin > Lab PCs.

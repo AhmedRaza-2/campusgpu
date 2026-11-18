@@ -42,7 +42,9 @@ def grant_welcome(db: Session, user: User) -> None:
 
 
 def login_user(db: Session, settings: Settings, email: str, name: str = "", picture: str = "",
-               dev_role: Optional[str] = None) -> User:
+               dev_role: Optional[str] = None, approval: bool = False) -> User:
+    """Find or create the account. `approval`: a new account waits for an admin (public site),
+    except people on the admin list, who are let in at once so the site can never be locked."""
     email = email.strip().lower()
     if not EMAIL_RE.match(email):
         raise LoginDenied("Invalid email address")
@@ -53,6 +55,8 @@ def login_user(db: Session, settings: Settings, email: str, name: str = "", pict
         role, status = dev_role, "active"
     elif role == "external" and not settings.allow_external:
         raise LoginDenied("Please sign in with your university account.")
+    if approval and role != "admin":
+        status = "pending"
 
     now = clock.now()
     user = db.scalar(select(User).where(User.email == email))

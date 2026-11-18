@@ -12,12 +12,12 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 
-from . import accounts, clock
+from . import accounts, clock, events
 from .config import rules_allow_all
 from sqlalchemy import select
 
 from .deps import DB, Ctx, CurrentUser
-from .models import User
+from .models import Department, User
 from .security import (GOOGLE_ONLY, MIN_PASSWORD, SESSION_COOKIE, SESSION_HOURS, check_password,
                        create_session_token, create_state_token, hash_password, read_state_token)
 from .serializers import user_dict
@@ -39,7 +39,7 @@ def auth_config(ctx: Ctx):
     s = ctx.settings
     return {"app_name": s.app_name, "google": bool(s.google_client_id and s.google_client_secret),
             "dev_login": s.dev_login and not s.public_site, "dev_login_key_required": bool(s.dev_login_key),
-            "password_login": s.public_site, "invite_key_required": s.public_site and bool(s.account_key()),
+            "password_login": s.public_site, "access_requests": s.public_site, "invite_key_required": False,
             "allow_external": s.allow_external, "allow_all": rules_allow_all(s.uni_email_rules),
             "uni_rules_configured": bool(s.uni_email_rules.strip())}
 
@@ -106,10 +106,14 @@ class PasswordLogin(BaseModel):
     key: str = ""  # the invite key, only needed to create an account
 
 
+PENDING_TEXT = "Your access request is waiting for an admin to approve it. Try again later."
+DECLINED_TEXT = "Your access request was not approved, or this account is blocked. Contact the lab admin."
+
+
 @router.post("/auth/password-login")
 def password_login(body: PasswordLogin, request: Request, response: Response, db: DB, ctx: Ctx):
-    """Public site sign-in. An existing account signs in with its password. A new email address
-    becomes an account when the invite key is right; its first password is set then."""
+    """Public site sign-in for approved accounts. Nobody creates an account here: new people
+    send an access request (below) and an admin approves or declines it."""
     s = ctx.settings
     if not s.public_site:
         raise HTTPException(404, "Password sign-in is not enabled on this server")
@@ -120,29 +124,88 @@ def password_login(body: PasswordLogin, request: Request, response: Response, db
     user = db.scalar(select(User).where(User.email == email))
     if user is not None and user.password_hash == GOOGLE_ONLY:
         raise HTTPException(403, "This account signs in with Google. Use the Google button.")
-    if user is not None and user.password_hash:
-        if not check_password(body.password, user.password_hash):
-            _failed(who, recent_ip)
-            _failed(per_email, recent_email)
-            raise HTTPException(403, "Wrong email or password.")
-        _key_failures.pop(per_email, None)
-    else:
-        # A new account (or one whose password an admin reset): the invite key proves the person was invited.
-        if s.account_key() and not body.key.strip():
-            raise HTTPException(403, "New here? Enter the invite key to create your account."
-                                if user is None else "Your password was reset. Enter the invite key to choose a new one.")
-        _check_login_key(request, s.account_key(), body.key.strip(), "invite key")
-        if len(body.password) < MIN_PASSWORD:
-            raise HTTPException(400, f"Choose a password of at least {MIN_PASSWORD} characters.")
+    if user is None or not user.password_hash:
+        _failed(who, recent_ip)
+        raise HTTPException(403, "No account with this email and password. New here, or was your password reset? "
+                                 "Send an access request.")
+    if not check_password(body.password, user.password_hash):
+        _failed(who, recent_ip)
+        _failed(per_email, recent_email)
+        raise HTTPException(403, "Wrong email or password.")
+    _key_failures.pop(per_email, None)
+    if user.status == "pending":
+        raise HTTPException(403, PENDING_TEXT)
+    if user.status == "blocked":
+        raise HTTPException(403, DECLINED_TEXT)
     try:
-        user = accounts.login_user(db, s, email, body.name)
+        user = accounts.login_user(db, s, email)
     except accounts.LoginDenied as exc:
         raise HTTPException(403, str(exc))
-    if not user.password_hash:
-        user.password_hash = hash_password(body.password)
     db.flush()
     _set_cookie(response, s, user.id)
     return user_dict(user)
+
+
+class AccessRequest(BaseModel):
+    email: str
+    password: str
+    name: str = ""
+    department_id: Optional[int] = None
+    note: str = ""
+
+
+MAX_ACCESS_REQUESTS, ACCESS_WINDOW = 5, 600.0
+
+
+@router.post("/auth/request-access")
+def request_access(body: AccessRequest, request: Request, response: Response, db: DB, ctx: Ctx):
+    """Ask for an account. It waits (status 'pending') until an admin approves it under People;
+    welcome credits come with the approval. People on the admin list are let in at once."""
+    s = ctx.settings
+    if not s.public_site:
+        raise HTTPException(404, "Access requests are not used on this server")
+    key = "access:" + _client(request)
+    recent = _throttled(key, MAX_ACCESS_REQUESTS, ACCESS_WINDOW)
+    _failed(key, recent)  # every request counts, so nobody floods the admins
+    email = body.email.strip().lower()
+    if not accounts.EMAIL_RE.match(email):
+        raise HTTPException(400, "Enter a valid email address.")
+    if len(body.password) < MIN_PASSWORD:
+        raise HTTPException(400, f"Choose a password of at least {MIN_PASSWORD} characters.")
+    if not body.name.strip():
+        raise HTTPException(400, "Tell us your name, so the admin knows who is asking.")
+    user = db.scalar(select(User).where(User.email == email))
+    if user is not None:
+        if user.password_hash == GOOGLE_ONLY:
+            raise HTTPException(403, "This account signs in with Google. Use the Google button.")
+        if user.status == "blocked":
+            raise HTTPException(403, DECLINED_TEXT)
+        if user.password_hash and user.status == "pending":
+            raise HTTPException(409, "Your request is already waiting for an admin.")
+        if user.password_hash:
+            raise HTTPException(409, "You already have an account. Sign in instead.")
+        # an admin reset the password: the new one needs the admin's approval again
+        user.password_hash = hash_password(body.password)
+        if user.role != "admin":
+            user.status = "pending"
+        user.signup_note = (body.note.strip() or "New password after a reset")[:300]
+        events.record(db, "user", f"{email} chose a new password and waits for approval", user_id=user.id)
+        return {"ok": True, "status": user.status}
+    try:
+        user = accounts.login_user(db, s, email, body.name.strip()[:255], approval=True)
+    except accounts.LoginDenied as exc:
+        raise HTTPException(403, str(exc))
+    user.password_hash = hash_password(body.password)
+    user.signup_note = body.note.strip()[:300]
+    if body.department_id and db.get(Department, body.department_id) is not None:
+        user.department_id = body.department_id
+    db.flush()
+    if user.status == "active":       # an admin from the admin list: straight in
+        _set_cookie(response, s, user.id)
+        return {"ok": True, "status": "active", "user": user_dict(user)}
+    events.record(db, "user", f"Access request from {email}" + (f": {user.signup_note}" if user.signup_note else ""),
+                  level="warn", user_id=user.id)
+    return {"ok": True, "status": "pending"}
 
 
 @router.post("/auth/logout")
@@ -199,9 +262,13 @@ def google_callback(request: Request, db: DB, ctx: Ctx, code: str = "", state: s
     if claims.get("exp", 0) < clock.now().timestamp() or not claims.get("email_verified"):
         return fail("Your Google email is not verified")
     try:
-        user = accounts.login_user(db, s, claims["email"], claims.get("name", ""), claims.get("picture", ""))
+        user = accounts.login_user(db, s, claims["email"], claims.get("name", ""), claims.get("picture", ""),
+                                   approval=s.public_site)
     except accounts.LoginDenied as exc:
         return fail(str(exc))
+    if s.public_site and user.status == "pending":
+        db.flush()
+        return fail(PENDING_TEXT)
     if not user.password_hash:  # proven by Google: nobody may take this address over with an invite key
         user.password_hash = GOOGLE_ONLY
     db.flush()

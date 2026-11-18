@@ -42,6 +42,8 @@ class User(Base):
     # (hand out its credit budget, review its members' credit requests).
     department_id: Mapped[Optional[int]] = mapped_column(ForeignKey("departments.id"), nullable=True, index=True)
     is_manager: Mapped[bool] = mapped_column(Boolean, default=False)
+    # Public site: what the person wrote when asking for access (shown to the admin who approves).
+    signup_note: Mapped[str] = mapped_column(String(300), default="")
 
     department: Mapped[Optional["Department"]] = relationship(lazy="joined", foreign_keys=[department_id])
 

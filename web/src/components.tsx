@@ -90,8 +90,8 @@ export function GpuSlot({ gpu, onPick }: { gpu: Gpu; onPick?: (g: Gpu) => void }
 
 /* ---------- a lab PC: faceplate + GPU slots ----------------------------------------- */
 export function Chassis({ node, onPick, extra }: { node: NodeInfo; onPick?: (g: Gpu) => void; extra?: ReactNode }) {
-  const status =
-    node.status === "online" ? "Online" : node.status === "offline" ? "Offline" : node.status === "maintenance" ? "Maintenance" : "Switched off";
+  const status = node.draining ? "Finishing the last session"
+    : node.status === "online" ? "Online" : node.status === "offline" ? "Offline" : node.status === "maintenance" ? "Maintenance" : "Switched off";
   return (
     <section className={cx("chassis", node.status !== "online" && "chassis--down")} aria-label={`Lab PC ${node.name}`}>
       <header className="chassis__plate">

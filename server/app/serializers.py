@@ -16,6 +16,7 @@ def user_dict(u: User) -> dict:
         "sign_in": "google" if u.password_hash == "!google" else "password" if u.password_hash else "",
         "department": dept_brief(u.department),
         "is_manager": bool(u.is_manager) and u.department_id is not None,
+        "signup_note": u.signup_note or "",
     }
 
 
@@ -48,7 +49,8 @@ def node_dict(n: Node, gpu_states: Optional[dict[int, tuple[str, Optional[dateti
     for g in n.gpus:
         state, until = gpu_states.get(g.id, ("free", None))
         if n.admin_state != "active":
-            state = n.admin_state
+            if state != "allocated" or not n.online:   # a session that is finishing still holds its GPU
+                state = n.admin_state
         elif not n.online:
             state = "offline"
         elif not g.healthy:
@@ -63,6 +65,7 @@ def node_dict(n: Node, gpu_states: Optional[dict[int, tuple[str, Optional[dateti
         "free_gpus": sum(1 for g in gpus if g["state"] == "free"),
         "owner_name": (n.owner.name or n.owner.email.split("@")[0]) if n.owner else None,
         "share_start_min": n.share_start_min, "share_end_min": n.share_end_min, "shared_now": open_now,
+        "draining": n.admin_state != "active" and any(g["state"] == "allocated" for g in gpus),
         "rate_mode": n.rate_mode or "auto", "department": dept_brief(n.department), "usable": may_use(n, viewer),
     }
     if admin:

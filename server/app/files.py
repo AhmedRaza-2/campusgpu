@@ -21,6 +21,11 @@ def artifact_path(s: Settings, booking_id: str) -> Path:
     return s.data_path() / "artifacts" / f"{booking_id}.zip"
 
 
+def checkpoint_path(s: Settings, booking_id: str) -> Path:
+    """The last saved state of a running job (its output folder), so a re-run can continue from it."""
+    return s.data_path() / "checkpoints" / f"{booking_id}.zip"
+
+
 def safe_name(name: str) -> str:
     base = Path(name.replace("\\", "/")).name
     base = re.sub(r"[^A-Za-z0-9._ -]", "_", base).strip(". ")

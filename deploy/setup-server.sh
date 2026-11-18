@@ -103,8 +103,7 @@ if [[ -n "$ok" ]]; then echo "  CampusGPU is running."; else
 fi
 echo
 echo "  Website      : https://$DOMAIN"
-echo "  Invite link  : https://$DOMAIN/?key=$INVITE"
-echo "                 (send it to people you invite; they create an account with it once)"
+echo "  Sign-up      : people press Request access on the website; approve them under Admin > People"
 echo "  Admins       : ${ADMINS:-none yet - run again with --admin-email you@example.com}"
 echo "  Settings     : $ENV_FILE   (then: cd $HERE && docker compose up -d)"
 echo "=========================================================================="

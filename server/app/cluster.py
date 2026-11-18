@@ -150,7 +150,7 @@ def desired_state(db: Session, node: Node) -> list[dict]:
             "workload_type": b.workload_type, "command": b.command, "image": b.image, "env": b.env or {},
             "gpu_indices": sorted(g.index for g in b.gpus), "end_at": iso(b.end_at),
             "bundle_name": b.bundle_name, "jupyter_token": b.jupyter_token, "base_url": f"/s/{b.id}/",
-            "title": b.title,
+            "title": b.title, "resume": (b.env or {}).get("CAMPUSGPU_RESUME") == "1",
         })
         out.append(item)
     return out

@@ -75,8 +75,9 @@ function Shell() {
   const { me, refresh } = useAuth();
   const cluster = usePoll(() => api.get<ClusterOverview>("/api/cluster/overview"), 5000);
   const reviewer = me.is_manager || me.role === "admin";
-  const waiting = usePoll(() => (reviewer ? api.get<{ pending: number }>("/api/credits/review/count") : Promise.resolve({ pending: 0 })), 30000, [reviewer]);
+  const waiting = usePoll(() => (reviewer ? api.get<{ pending: number; access: number }>("/api/credits/review/count") : Promise.resolve({ pending: 0, access: 0 })), 30000, [reviewer]);
   const pending = waiting.data?.pending ?? 0;
+  const adminWaiting = pending + (waiting.data?.access ?? 0);  // credit requests + people asking for access
   useEffect(() => {
     const t = window.setInterval(refresh, 30000);
     return () => window.clearInterval(t);
@@ -110,7 +111,7 @@ function Shell() {
             )}
             {me.role === "admin" && (
               <NavLink to="/admin">
-                Admin{pending > 0 && <span className="badge" aria-label={`${pending} requests waiting`}>{pending}</span>}
+                Admin{adminWaiting > 0 && <span className="badge" aria-label={`${adminWaiting} requests waiting`}>{adminWaiting}</span>}
               </NavLink>
             )}
           </nav>

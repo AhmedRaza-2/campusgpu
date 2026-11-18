@@ -5,12 +5,15 @@ Guarantees
   * a job is killed at its deadline even if the server is unreachable (hard deadline)
   * the final status is never lost: it waits in a persisted outbox until the server acknowledges it
   * logs are shipped incrementally with byte offsets (idempotent), results are zipped and uploaded
+  * the output folder is kept on the server as a checkpoint while the job runs (and once more when
+    this agent is stopped), so that if this PC goes away the job continues on another GPU from there
 """
 from __future__ import annotations
 
 import base64
 import json
 import logging
+import os
 import shutil
 import threading
 import time
@@ -31,6 +34,9 @@ LOG_CHUNK = 256 * 1024
 LOG_INTERVAL = 1.5
 HARD_DEADLINE_GRACE = 30          # seconds after end_at before the agent kills the job on its own
 MAX_EXTRACT_BYTES = 4 * 1024**3
+CHECKPOINT_EVERY = 60.0           # seconds between checkpoint uploads (only when the output changed)
+CHECKPOINT_MAX_BYTES = 200 * 1024 * 1024   # bigger output folders are not copied (too slow to move around)
+CHECKPOINT_SETTLE = 2.0           # seconds a file must stay unchanged before it is copied (no half-written checkpoints)
 
 
 def parse_iso(text: str) -> datetime:
@@ -50,23 +56,76 @@ def safe_extract(zip_path: Path, dest: Path) -> None:
         zf.extractall(dest)
 
 
-def pack_results(folder: Path, zip_path: Path, limit_bytes: int, skip: tuple[str, ...] = ()) -> bool:
-    """Zip `folder`. Returns False when there was nothing to pack."""
+def open_shared(path: Path):
+    """Open a file for reading WITHOUT ever getting in the way of the job that owns it.
+
+    On Windows a plain open() makes the writer's `os.replace` / delete of that file fail with
+    "Access is denied" while we read it, so a copy made for a checkpoint could crash the user's own
+    program in the middle of saving. Opening with FILE_SHARE_READ | WRITE | DELETE avoids that.
+    """
+    if os.name != "nt":
+        return open(path, "rb")
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = ctypes.c_void_p
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                                wintypes.DWORD, ctypes.c_void_p]
+    handle = k32.CreateFileW(str(path), 0x80000000, 0x1 | 0x2 | 0x4, None, 3, 0x80, None)  # GENERIC_READ, share all, OPEN_EXISTING
+    if handle in (None, ctypes.c_void_p(-1).value):
+        raise OSError(ctypes.get_last_error(), f"cannot open {path}")
+    return os.fdopen(msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY), "rb")
+
+
+def pack_results(folder: Path, zip_path: Path, limit_bytes: int, skip: tuple[str, ...] = (), shared: bool = False) -> bool:
+    """Zip `folder`. Returns False when there was nothing to pack. `shared`: read the files without
+    blocking the job that may still be writing, renaming or deleting them (checkpoints)."""
     files = [p for p in folder.rglob("*") if p.is_file() and not any(part in skip for part in p.relative_to(folder).parts)]
     if not files:
         return False
-    total, truncated = 0, False
+    total, truncated, packed = 0, False, 0
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for p in sorted(files):
-            size = p.stat().st_size
-            if total + size > limit_bytes:
-                truncated = True
-                continue
-            zf.write(p, p.relative_to(folder).as_posix())
+            try:
+                size = p.stat().st_size
+                if total + size > limit_bytes:
+                    truncated = True
+                    continue
+                arc = p.relative_to(folder).as_posix()
+                if shared:
+                    info = zipfile.ZipInfo.from_file(p, arc)
+                    info.compress_type = zipfile.ZIP_DEFLATED
+                    with open_shared(p) as src, zf.open(info, "w") as dst:
+                        shutil.copyfileobj(src, dst, 1 << 20)
+                else:
+                    zf.write(p, arc)
+            except OSError:
+                if shared:
+                    continue  # the job deleted or replaced it while we copied: skip, the next checkpoint has it
+                raise
+            packed += 1
             total += size
         if truncated:
             zf.writestr("README_TRUNCATED.txt", "Some files were left out because the results exceeded the size limit.\n")
-    return True
+    return packed > 0 or truncated
+
+
+def folder_signature(folder: Path) -> Optional[tuple[int, int, int]]:
+    """(file count, total bytes, newest modification) of a folder; None when it has no files.
+    Cheap way to see whether anything changed since the last checkpoint."""
+    count = total = newest = 0
+    for p in folder.rglob("*"):
+        try:
+            if not p.is_file():
+                continue
+            st = p.stat()
+        except OSError:
+            continue
+        count += 1
+        total += st.st_size
+        newest = max(newest, st.st_mtime_ns)
+    return (count, total, newest) if count else None
 
 
 class Job(threading.Thread):
@@ -81,6 +140,7 @@ class Job(threading.Thread):
         self.port: Optional[int] = None
         self.handle: Optional[Handle] = None
         self.stop_event = threading.Event()
+        self.done = threading.Event()   # set when the job is over: ends the checkpoint thread
         self.stop_reason = ""
         self.sent = 0
         self.last_ship = 0.0
@@ -136,6 +196,19 @@ class Job(threading.Thread):
                 shutil.copy2(tmp, self.workdir / name)
             shutil.rmtree(self.workdir / "_upload", ignore_errors=True)
             self.note(f"unpacked {name}")
+        if self.spec.get("resume"):   # a re-run after a lost computer: restore what the last attempt saved
+            tmp = self.workdir / "_resume.zip"
+            try:
+                got = self.mgr.client.download_checkpoint(self.bid, tmp)
+            except Exception as exc:  # noqa: BLE001
+                got = None
+                self.note(f"could not fetch the earlier checkpoint: {exc}")
+            if got is not None:
+                safe_extract(tmp, self.workdir / "output")
+                tmp.unlink(missing_ok=True)
+                self.note("continuing: the output folder of the earlier attempt was restored")
+            else:
+                self.note("no earlier checkpoint was found; starting from the beginning")
 
     def launch_and_supervise(self) -> int:
         jupyter = self.spec.get("workload_type") == "jupyter"
@@ -150,6 +223,8 @@ class Job(threading.Thread):
                 raise LaunchError("JupyterLab did not start (is it installed for this runner?)")
             self.state = "running"
             self.mgr.send_status(self.bid, {"state": "running", "port": self.port})
+            if not jupyter:
+                threading.Thread(target=self._checkpoint_loop, name=f"ckpt-{self.bid}", daemon=True).start()
             log.info("job %s running (pid %s, port %s)", self.bid, self.handle.popen.pid, self.port)
             terminating = False
             while True:
@@ -201,8 +276,44 @@ class Job(threading.Thread):
             log.debug("log shipping postponed: %s", exc)
             return False
 
+    # ---- checkpoints -------------------------------------------------------------------
+    def _checkpoint_loop(self) -> None:
+        sig = None
+        while not self.done.wait(CHECKPOINT_EVERY):
+            sig = self.save_checkpoint(sig, settled=True)
+
+    def save_checkpoint(self, last_sig, settled: bool = False):
+        """Upload the output folder if it changed since `last_sig`. Returns the signature to compare next time.
+        `settled`: wait until the files have stopped changing for a moment (a checkpoint written in
+        several files is then never copied half done). Failures are only logged: a missing
+        checkpoint just means a re-run starts from the beginning."""
+        folder = self.workdir / "output"
+        try:
+            if not folder.is_dir():
+                return last_sig
+            sig = folder_signature(folder)
+            if sig is None or sig == last_sig:
+                return last_sig
+            if settled and time.time() - sig[2] / 1e9 < CHECKPOINT_SETTLE:
+                return last_sig   # still being written: look again at the next round
+            if sig[1] > CHECKPOINT_MAX_BYTES:
+                if last_sig is None:
+                    self.note("the output folder is too large to keep as a checkpoint (limit 200 MB)")
+                return sig
+            zip_path = self.cfg.work_path / f"{self.bid}.ckpt.zip"
+            try:
+                if pack_results(folder, zip_path, CHECKPOINT_MAX_BYTES, (), shared=True):
+                    self.mgr.client.upload_checkpoint(self.bid, zip_path)
+                return sig
+            finally:
+                zip_path.unlink(missing_ok=True)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("checkpoint of %s postponed: %s", self.bid, exc)
+            return last_sig
+
     # ---- end ----------------------------------------------------------------------
     def finalize(self, started: bool, exit_code: Optional[int], message: str) -> None:
+        self.done.set()
         try:
             if self.handle is not None and self.handle.poll() is None:
                 self.handle.terminate(2)
@@ -210,6 +321,8 @@ class Job(threading.Thread):
                 kill_tree(self.handle.popen.pid, 1)
         except Exception:  # noqa: BLE001
             pass
+        if started and self.mgr.stopping and exit_code != 0:
+            self.save_checkpoint(None)   # this agent is going away: leave the freshest state for the re-run
         self.upload_results()
         for _ in range(5):
             if self.ship_logs(force=True):

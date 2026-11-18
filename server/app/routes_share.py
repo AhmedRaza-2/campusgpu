@@ -12,7 +12,12 @@ Prices are not set by owners: a PC costs what its GPU model costs on the univers
 Sharing state maps onto the admin state the scheduler already understands:
     on      -> active        bookable
     paused  -> maintenance   running sessions continue, no new bookings, reservations move elsewhere
-    off     -> disabled      running sessions are stopped (unused time refunded), reservations move
+    off     -> disabled      the same, for good: running sessions finish, then the computer is the
+                             owner's again. Nobody is ever cut off in the middle of a session.
+
+Whatever a computer's state, a session that is already running is never stopped by its owner
+(connection draining, like cordon-and-drain in Kubernetes). Bookings that have not started yet
+move to another computer; the ones that cannot move are cancelled at once with a full refund.
 """
 from __future__ import annotations
 
@@ -23,6 +28,7 @@ from pydantic import BaseModel
 from sqlalchemy import func, select
 
 from . import clock, cluster, events, lifecycle, routes_join, scheduling, settings_store
+from .clock import iso
 from .deps import DB, ActiveUser, Ctx
 from .models import LIVE, TERMINAL, Booking, EnrollmentCode, LedgerEntry, Node, User
 from .routes_cluster import gpu_states
@@ -102,10 +108,11 @@ def my_nodes(user: ActiveUser, db: DB, ctx: Ctx):
     out = []
     for n in nodes:
         d = node_dict(n, states, tunnel_connected=bool(hub and hub.connected(n.id)), admin=True)
+        live = db.scalars(select(Booking).where(Booking.node_id == n.id, Booking.status.in_(LIVE))).all()
+        ends = [b.end_at for b in live if b.end_at]
         d.update(sharing=STATE_TO_SHARING.get(n.admin_state, "off"), earned=int(earned.get(n.id) or 0),
                  sessions_served=served[n.id][0], gpu_hours_served=round(served[n.id][1], 1),
-                 running_now=db.scalar(select(func.count()).select_from(Booking)
-                                       .where(Booking.node_id == n.id, Booking.status.in_(LIVE))) or 0)
+                 running_now=len(live), returns_at=iso(max(ends)) if ends else None)
         out.append(d)
     return out
 
@@ -158,9 +165,10 @@ def edit_node(node_id: int, body: NodeEdit, user: ActiveUser, db: DB, ctx: Ctx):
         if state != node.admin_state:
             events.record(db, "node", f"Owner set '{node.name}' to sharing {body.sharing}", node_id=node.id, user_id=user.id)
         node.admin_state = state
-        if state == "disabled":
-            for b in db.scalars(select(Booking).where(Booking.node_id == node.id, Booking.status.in_(("starting", "running")))):
-                lifecycle.request_stop(db, b, now, "The owner stopped sharing this computer")
         if state != "active":  # reservations move to other PCs now, not on the next controller tick
             scheduling.migrate_reservations(db, ctx.settings, node, now)
+            for b in db.scalars(select(Booking).where(Booking.node_id == node.id, Booking.status == "scheduled")):
+                lifecycle.finish(db, b, now, "cancelled",
+                                 "The owner took the computer back and no other GPU was free at that time",
+                                 refund=b.price - b.refunded)
     return node_dict(node, admin=True) | {"sharing": STATE_TO_SHARING.get(node.admin_state, "off")}

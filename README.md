@@ -52,7 +52,8 @@ deploy\deploy.cmd azureuser@SERVER -Domain SERVER-NAME -AdminEmail you@gmail.com
 ```
 
 Step by step: [docs/HOSTING.md](docs/HOSTING.md). On the site:
-- People join with the invite link and then sign in with email and password.
+- New people press **Request access**; an admin approves or declines them under Admin > People.
+  Approved people sign in with email and password. Nobody can sign themselves up.
 - GPU owners use **Share a GPU**.
 - Users click **Open JupyterLab**, or book a script. A script can run once, try several settings at
   once, or be split across several GPUs.
@@ -119,8 +120,8 @@ running jobs and a reservation. Jobs really run (on the CPU), so you see real ou
 ## Tests and measurements
 
 ```powershell
-cd server; python -m pytest -q; cd ..                # 160 tests: scheduler, bookings, money, sign-in, sharing, splits, re-runs, departments, credits
-python -m pytest tests_e2e -q -p no:cacheprovider     # 13 end-to-end tests: real server, agents, jobs, JupyterLab, splits, a crashed PC
+cd server; python -m pytest -q; cd ..                # 171 tests: scheduler, bookings, money, sign-in, sharing, splits, re-runs, departments, credits
+python -m pytest tests_e2e -q -p no:cacheprovider     # 14 end-to-end tests: real server, agents, jobs, JupyterLab, splits, a crashed PC, continuing from a checkpoint
 python tools/simulate.py --days 14 --load 0.7,1.0,1.2 # scheduling policies compared
 python tools/loadtest.py                              # 50 lab PCs, 25 users against a real server
 ```

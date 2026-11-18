@@ -1,10 +1,21 @@
 /* CampusGPU portal
-   Palette from server-rack status lights: teal = free/link, amber = activity, grey = off.
+   Colour, 60-30-10:  60 lab grey (pages, panels)  30 circuit-board green (header, hero, dark panels)
+   10 signal amber (primary actions, the lit GPU) - the colours of a GPU board and its status light.
+   Status lights keep their meaning everywhere: green = free, amber = busy, grey = off.
    Type: Barlow (body) + Barlow Semi Condensed (headings, numbers) - the DIN-like face of equipment labels. */
 
 :root {
-  --paper: #f1f3f2;
+  --paper: #eef2f0;
   --panel: #ffffff;
+  --brand: #0f3b34;          /* 30: circuit-board green */
+  --brand-2: #17493f;
+  --brand-deep: #0a2c27;
+  --brand-ink: #eaf3f0;
+  --brand-muted: #a9c4bc;
+  --brand-rule: rgba(234, 243, 240, 0.14);
+  --accent: #f2a93b;         /* 10: signal amber */
+  --accent-hover: #ffba52;
+  --accent-ink: #1c1404;
   --panel-2: #f7f8f8;
   --ink: #18211e;
   --ink-2: #3d4a45;
@@ -42,6 +53,15 @@
   :root:not([data-theme="light"]) {
     --paper: #111816;
     --panel: #18211e;
+    --brand: #0c302a;
+    --brand-2: #133f37;
+    --brand-deep: #081f1b;
+    --brand-ink: #e3eee9;
+    --brand-muted: #9cb7af;
+    --brand-rule: rgba(227, 238, 233, 0.12);
+    --accent: #f2a93b;
+    --accent-hover: #ffba52;
+    --accent-ink: #1c1404;
     --panel-2: #1d2724;
     --ink: #e3ebe7;
     --ink-2: #c3cfca;
@@ -103,25 +123,33 @@ h1, h2, h3 { font-family: var(--font-display); line-height: 1.15; margin: 0; }
 .boot { display: grid; place-items: center; min-height: 100vh; color: var(--muted); font-family: var(--font-display); font-size: 1.25rem; }
 
 /* ---------- header -------------------------------------------------------------- */
-.top { background: var(--panel); border-bottom: 1px solid var(--rule); position: sticky; top: 0; z-index: 20; }
+.top { background: var(--brand); color: var(--brand-ink); border-bottom: 1px solid var(--brand-deep); position: sticky; top: 0; z-index: 20; }
 .top__inner { max-width: 1240px; margin: 0 auto; padding: 10px 16px; display: flex; align-items: center; gap: 24px; flex-wrap: wrap; }
 .top__strip { max-width: 1240px; margin: 0 auto; padding: 0 16px 10px; display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
 
 .brand { display: inline-flex; align-items: center; gap: 10px; font-family: var(--font-display); font-weight: 700; font-size: 1.25rem; color: var(--ink); text-decoration: none; letter-spacing: 0.01em; }
 .brand:hover { color: var(--ink); }
+.top .brand, .top .brand:hover, .brand--light { color: var(--brand-ink); }
 .brand--large { font-size: 1.5rem; margin: 0 0 32px; }
-.brand__mark { display: inline-grid; grid-template-columns: repeat(2, 8px); gap: 3px; padding: 4px; background: var(--ink); border-radius: 5px; }
+.brand__mark { display: inline-grid; grid-template-columns: repeat(2, 8px); gap: 3px; padding: 4px; background: var(--brand-deep); border-radius: 5px; box-shadow: inset 0 0 0 1px var(--brand-rule); }
 .brand__mark i { width: 8px; height: 8px; border-radius: 2px; background: var(--free); }
-.brand__mark i:nth-child(2) { background: var(--busy); }
+.brand__mark i:nth-child(2) { background: var(--accent); }
 
 .nav { display: flex; gap: 4px; flex-wrap: wrap; flex: 1; }
-.nav a { color: var(--ink-2); text-decoration: none; padding: 6px 10px; border-radius: var(--r-ctl); font-weight: 500; }
-.nav a:hover { background: var(--panel-2); color: var(--ink); }
-.nav a.active { color: var(--ink); background: var(--action-soft); }
+.nav a { color: var(--brand-muted); text-decoration: none; padding: 6px 10px; border-radius: var(--r-ctl); font-weight: 500;
+  transition: background-color 160ms ease, color 160ms ease; }
+.nav a:hover { background: rgba(255, 255, 255, 0.07); color: var(--brand-ink); }
+.nav a.active { color: var(--brand-ink); background: rgba(255, 255, 255, 0.09); box-shadow: inset 0 -2px 0 var(--accent); }
 
 .account { display: flex; align-items: center; gap: 12px; margin-left: auto; }
-.account__balance { font-family: var(--font-display); font-weight: 600; text-decoration: none; color: var(--ink); }
-.account__name { color: var(--muted); max-width: 16ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.account__balance { font-family: var(--font-display); font-weight: 600; text-decoration: none; color: var(--accent); }
+.account__balance:hover { color: var(--accent-hover); }
+.account__name { color: var(--brand-muted); max-width: 16ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.top .btn--ghost { color: var(--brand-muted); }
+.top .btn--ghost:hover { color: var(--brand-ink); background: rgba(255, 255, 255, 0.07); border-color: transparent; }
+.top .strip__text, .top .strip__queue { color: var(--brand-muted); }
+.top .strip__error { color: #ffb4a3; }
+.top .led--off { background: #4d5f5a; }
 
 /* the signature: one LED per GPU in the pool */
 .strip { display: flex; align-items: center; gap: 12px; min-width: 0; }
@@ -153,8 +181,12 @@ h1, h2, h3 { font-family: var(--font-display); line-height: 1.15; margin: 0; }
 .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; font: inherit; font-weight: 600; padding: 9px 16px; border-radius: var(--r-ctl); border: 1px solid var(--rule-strong); background: var(--panel); color: var(--ink); cursor: pointer; text-decoration: none; line-height: 1.25; }
 .btn:hover { border-color: var(--ink-2); color: var(--ink); }
 .btn:disabled { opacity: 0.5; cursor: not-allowed; }
-.btn--primary { background: var(--action); border-color: var(--action); color: var(--action-ink); }
-.btn--primary:hover { background: var(--action-hover); border-color: var(--action-hover); color: var(--action-ink); }
+.btn { transition: background-color 160ms ease, border-color 160ms ease, color 160ms ease, box-shadow 160ms ease; }
+.btn--primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.btn--primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); color: var(--accent-ink); }
+.btn--primary:focus-visible { outline-color: var(--brand); }
+.btn--onbrand { background: transparent; border-color: rgba(234, 243, 240, 0.35); color: var(--brand-ink); }
+.btn--onbrand:hover { background: rgba(255, 255, 255, 0.08); border-color: var(--brand-ink); color: var(--brand-ink); }
 .btn--danger { color: var(--danger); border-color: color-mix(in srgb, var(--danger) 45%, var(--rule)); }
 .btn--danger:hover { background: var(--danger-soft); color: var(--danger); border-color: var(--danger); }
 .btn--ghost { background: transparent; border-color: transparent; color: var(--ink-2); }
@@ -277,7 +309,7 @@ code.wrap { word-break: break-all; }
 .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--rule); margin-bottom: 20px; overflow-x: auto; }
 .tab { font: inherit; font-weight: 600; background: none; border: 0; border-bottom: 3px solid transparent; padding: 8px 12px; color: var(--ink-2); cursor: pointer; white-space: nowrap; }
 .tab:hover { color: var(--ink); }
-.tab--on { color: var(--ink); border-bottom-color: var(--action); }
+.tab--on { color: var(--ink); border-bottom-color: var(--accent); }
 
 /* ---------- booking ------------------------------------------------------------------------------ */
 .book { display: grid; grid-template-columns: minmax(0, 1fr) 340px; gap: 32px; align-items: start; }
@@ -507,3 +539,7 @@ code.wrap { word-break: break-all; }
 .chassis__dept--closed { background: var(--busy-soft); }
 .choice__opt--off { opacity: 0.6; }
 .field__value { margin: 4px 0; font-weight: 600; }
+
+.access-requests { margin-top: 0; margin-bottom: 32px; }
+.request--access { grid-template-columns: minmax(180px, 1fr) minmax(200px, 2fr) auto; align-items: center; border-left: 3px solid var(--accent); }
+@media (max-width: 760px) { .request--access { grid-template-columns: 1fr; } }

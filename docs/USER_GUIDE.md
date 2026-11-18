@@ -29,7 +29,9 @@ university through one website. This page says what each kind of user does, step
 
 ## Students and teachers
 
-1. **Sign in** with the invite link (first time) or your email and password.
+1. **Request access** on the website: your name, email, a password, your department and what you
+   need GPUs for. A lab admin approves it; then **sign in** with your email and password. You start
+   with free credits.
 2. **Choose your department** in the bar at the top (once). Its manager can then give you credits,
    and you can use lab PCs that are only for your department.
 3. **Use a GPU**:
@@ -39,6 +41,11 @@ university through one website. This page says what each kind of user does, step
    - *Use several GPUs at the same time?* lets you try several settings at once, or split your data
      across several GPUs and get one merged result.
 4. **Watch it** under *My sessions*: live output, then *Download results*.
+   If the computer your job runs on goes away (it is switched off, or loses the network), the job
+   **continues on another GPU by itself** and you are not charged twice. If your script saves its
+   progress in the `output` folder (for example a model checkpoint every epoch, written to a
+   temporary file and then renamed), it continues from there; otherwise it starts again from the
+   beginning. JupyterLab sessions cannot continue: they end with a refund.
 5. **Need more credits?** *Credits > Ask for credits*: an amount and what it is for. Your request
    goes to your department's managers, and to the admins. You see the answer on the same page.
 
@@ -46,7 +53,9 @@ university through one website. This page says what each kind of user does, step
 
 1. *Share a GPU > Make setup link*, then open the link on the computer with the GPU and run it once.
 2. Choose:
-   - **Sharing**: on, paused (running sessions finish, nothing new starts) or off;
+   - **Sharing**: on, paused or off. Either way **nobody is ever cut off**: a session that is running
+     finishes first and nothing new starts; the computer is yours again when it ends. Bookings that
+     have not started yet move to another computer, or are cancelled with a full refund.
    - **When**: at any time, or only during set hours (for example 18:00 to 08:00);
    - **Who may use it**: everyone at the university, or only your department.
 3. The price is set by the university for your GPU model. You earn a share of what people pay
@@ -71,6 +80,9 @@ An admin makes you a manager of your department. You then have a *Department* pa
 
 ## Admins
 
+0. **Access requests**: nobody can sign themselves up. Approve or decline people under
+   **People > Waiting for approval** (the Admin menu shows how many are waiting). Approved people get
+   the welcome credits. Addresses on the server's admin list (`CGPU_ADMIN_EMAILS`) are let in at once.
 1. **Departments**: add them (name and short code), give each a budget, and set its share of
    the pool (a share of 2 gets twice the GPU time of a share of 1 when everybody wants GPUs).
 2. **People**: put people in departments, tick *Manager* for the teacher or head who hands out

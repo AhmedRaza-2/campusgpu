@@ -42,8 +42,8 @@ META: dict[str, tuple[str, str, str, str]] = {
     "idle_warn_minutes": ("20", "Warn after idle (min)", "int", "The user sees a warning and can keep the session"),
     "idle_release_minutes": ("30", "Release after idle (min)", "int", "0 = never release idle sessions"),
     "max_parallel_runs": ("8", "Max parallel runs", "int", "Variants in one parallel-runs booking"),
-    "max_part_retries": ("2", "Re-runs of a lost part", "int",
-                         "A part of a sweep or split job whose PC went offline is re-run on another GPU this often (0 = never)"),
+    "max_part_retries": ("2", "Automatic re-runs of a lost job", "int",
+                         "A script job whose computer went offline continues on another GPU this often (0 = never)"),
     "topup_min": ("50", "Min top-up", "int", "Mock gateway"),
     "topup_max": ("5000", "Max top-up", "int", "Mock gateway"),
 }

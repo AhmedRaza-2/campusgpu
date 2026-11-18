@@ -121,16 +121,54 @@ def test_pause_keeps_running_sessions_and_blocks_new_ones(app, client, ctx):
     assert book(u, minutes=30).json()["status"] == "scheduled"  # sharing again: the free GPU is bookable
 
 
-def test_stop_sharing_ends_sessions_with_refund(app, client, ctx):
+def test_owner_stopping_sharing_never_cuts_a_running_session(app, client, ctx):
+    """Connection draining: 'Not shared' lets the session that is running finish; after it ends the
+    computer is the owner's again and nothing new is placed on it."""
     owner = make_user(app, "leave@uni.edu")
     agent, _ = share(owner, client, ctx)
-    u = make_user(app, "kicked@uni.edu")
+    u = make_user(app, "kept@uni.edu")
     b = start_job(u, agent, ctx, minutes=60)
-    owner.patch(f"/api/share/nodes/{agent.node_id}", json={"sharing": "off"})
-    assert get_booking(u, b["id"])["status"] == "stopping"
-    agent.status(b["id"], "finished", exit_code=0)
-    done = get_booking(u, b["id"])
-    assert done["status"] == "completed" and done["refunded"] == 22 and "stopped sharing" in done["end_reason"]
+    r = owner.patch(f"/api/share/nodes/{agent.node_id}", json={"sharing": "off"})
+    assert r.status_code == 200 and r.json()["sharing"] == "off"
+    assert get_booking(u, b["id"])["status"] == "running"                  # not stopped
+    mine = owner.get("/api/share/nodes").json()[0]
+    assert mine["sharing"] == "off" and mine["running_now"] == 1 and mine["returns_at"]
+    pool = u.get("/api/cluster/overview").json()["nodes"][0]
+    assert pool["draining"] is True and pool["gpus"][0]["state"] == "allocated"     # still shown as in use
+    assert book(make_user(app, "late@uni.edu"), minutes=30).status_code == 409       # nothing new starts there
+    tick(ctx, 30)
+    agent.sync()
+    assert get_booking(u, b["id"])["status"] == "running"                  # still running a while later
+    agent.status(b["id"], "finished", exit_code=0)                         # it ends by itself ...
+    assert get_booking(u, b["id"])["status"] == "completed"
+    assert owner.get("/api/share/nodes").json()[0]["running_now"] == 0
+    assert u.get("/api/cluster/overview").json()["nodes"][0]["draining"] is False
+    assert book(u, minutes=30).status_code == 409                          # ... and the computer stays the owner's
+    owner.patch(f"/api/share/nodes/{agent.node_id}", json={"sharing": "on"})
+    assert book(u, minutes=30).json()["status"] == "scheduled"
+
+
+def test_reservations_move_when_the_owner_takes_the_pc_back_or_are_cancelled_with_a_refund(app, client, ctx):
+    owner = make_user(app, "back@uni.edu")
+    mine, _ = share(owner, client, ctx, name="owners-pc")
+    u = make_user(app, "booked@uni.edu")
+    start = aligned(120)
+    first = book(u, mode="reserve", start_at=start, minutes=60).json()
+    assert first["node"]["name"] == "owners-pc" and balance(u) == 470
+    # no other PC: the reservation cannot move, so it is cancelled at once and paid back in full
+    owner.patch(f"/api/share/nodes/{mine.node_id}", json={"sharing": "paused"})
+    done = get_booking(u, first["id"])
+    assert done["status"] == "cancelled" and "took the computer back" in done["end_reason"] and balance(u) == 500
+    owner.patch(f"/api/share/nodes/{mine.node_id}", json={"sharing": "on"})
+    # with another PC free at that time it moves there instead and stays booked
+    other = FakeAgent(client, ctx, "lab-b", gpus=1)
+    other.heartbeat()
+    second = book(u, mode="reserve", start_at=start, minutes=60, node_id=None).json()
+    on_owner = second["node"]["name"] == "owners-pc"
+    owner.patch(f"/api/share/nodes/{mine.node_id}", json={"sharing": "off"})
+    moved = get_booking(u, second["id"])
+    assert moved["status"] == "scheduled" and moved["node"]["name"] == "lab-b"
+    assert (not on_owner) or moved["node"]["name"] != "owners-pc"
 
 
 # ---- sharing hours -----------------------------------------------------------------------------

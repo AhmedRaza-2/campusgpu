@@ -42,6 +42,12 @@ def list_departments(user: CurrentUser, db: DB):
     return [dept_brief(d) for d in db.scalars(select(Department).order_by(Department.name))]
 
 
+@router.get("/public/departments")
+def public_departments(db: DB):
+    """Department names for the access-request form (before anyone is signed in)."""
+    return [dept_brief(d) for d in db.scalars(select(Department).order_by(Department.name))]
+
+
 class MeIn(BaseModel):
     department_id: Optional[int] = None
     name: Optional[str] = None

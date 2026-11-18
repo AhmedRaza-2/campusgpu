@@ -111,9 +111,12 @@ def review(user: CurrentUser, db: DB, status: str = "pending"):
 def review_count(user: CurrentUser, db: DB):
     cond = _reviewable(user)
     if cond is None:
-        return {"pending": 0}
+        return {"pending": 0, "access": 0}
+    access = 0
+    if user.role == "admin":  # people waiting for their access request to be approved
+        access = db.scalar(select(func.count()).select_from(User).where(User.status == "pending")) or 0
     return {"pending": db.scalar(select(func.count()).select_from(CreditRequest)
-                                 .where(cond, CreditRequest.status == "pending")) or 0}
+                                 .where(cond, CreditRequest.status == "pending")) or 0, "access": access}
 
 
 class DecideIn(BaseModel):

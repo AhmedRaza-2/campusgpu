@@ -31,6 +31,7 @@ HOUSEKEEPING_EVERY = timedelta(minutes=10)
 METRIC_DAYS = 3
 EVENT_DAYS = 30
 RESULT_DAYS = 7
+CHECKPOINT_DAYS = 2
 
 
 def update_liveness(db: Session, ctx: Context, now: datetime) -> None:
@@ -126,6 +127,9 @@ def housekeeping(db: Session, ctx: Context, now: datetime) -> None:
     ctx.state["housekeeping"] = now
     db.execute(delete(MetricSample).where(MetricSample.ts < now - timedelta(days=METRIC_DAYS)))
     db.execute(delete(Event).where(Event.ts < now - timedelta(days=EVENT_DAYS)))
+    old_ckpt = now - timedelta(days=CHECKPOINT_DAYS)
+    for b in db.scalars(select(Booking).where(Booking.status.in_(TERMINAL), Booking.finished_at < old_ckpt)):
+        files.checkpoint_path(ctx.settings, b.id).unlink(missing_ok=True)
     cutoff = now - timedelta(days=RESULT_DAYS)
     for b in db.scalars(select(Booking).where(Booking.status.in_(TERMINAL), Booking.finished_at < cutoff)):
         if b.has_artifacts:

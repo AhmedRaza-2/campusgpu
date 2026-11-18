@@ -11,7 +11,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from . import clock, cluster, events, files, lifecycle
+from . import clock, cluster, events, files, lifecycle, parallel
 from .clock import iso
 from .deps import DB, AgentNode, Ctx
 from .models import LIVE, Booking
@@ -115,6 +115,45 @@ def get_bundle(booking_id: str, node: AgentNode, db: DB, ctx: Ctx):
     if not path.is_file():
         raise HTTPException(404, "Upload missing on server")
     return FileResponse(path, filename=b.bundle_name)
+
+
+@router.put("/bookings/{booking_id}/checkpoint")
+async def put_checkpoint(booking_id: str, request: Request, node: AgentNode, db: DB, ctx: Ctx):
+    """The agent keeps the job's output folder here while the job runs (and once more when the agent
+    is stopped), so that a re-run on another GPU can continue from it. Only the newest copy is kept."""
+    def check() -> None:
+        b = _own(db, node, booking_id)
+        if b.status not in LIVE:
+            raise HTTPException(409, "The job is not running")
+        db.commit()
+
+    await run_in_threadpool(check)
+    limit = ctx.settings.max_artifact_mb * 1024 * 1024
+    dest = files.checkpoint_path(ctx.settings, booking_id)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(f".{uuid.uuid4().hex}.part")
+    size = 0
+    try:
+        with tmp.open("wb") as fh:
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > limit:
+                    raise HTTPException(413, "The checkpoint is larger than the allowed size")
+                await run_in_threadpool(fh.write, chunk)
+        os.replace(tmp, dest)   # atomic: a re-run never reads a half-written checkpoint
+    finally:
+        tmp.unlink(missing_ok=True)
+    return {"ok": True, "size": size}
+
+
+@router.get("/bookings/{booking_id}/checkpoint")
+def get_checkpoint(booking_id: str, node: AgentNode, db: DB, ctx: Ctx):
+    """The checkpoint a re-run starts from: that of the previous attempt (or the one before it)."""
+    b = _own(db, node, booking_id)
+    src = parallel.resume_source(db, ctx.settings, b)
+    if src is None:
+        raise HTTPException(404, "No checkpoint")
+    return FileResponse(files.checkpoint_path(ctx.settings, src), filename="checkpoint.zip")
 
 
 @router.put("/bookings/{booking_id}/artifacts")

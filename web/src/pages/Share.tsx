@@ -1,7 +1,7 @@
 import { FormEvent, useState } from "react";
 import { api, CodeInfo, errorText, SharedNode, ShareInfo } from "../api";
 import { Chassis, CopyButton, Notice, SetupLinkPanel } from "../components";
-import { credits, cx, usePoll } from "../util";
+import { credits, cx, fmtWhen, usePoll } from "../util";
 
 /* Sharing hours are stored in UTC minutes after midnight; people think in local time. */
 const OFFSET = -new Date().getTimezoneOffset();
@@ -16,7 +16,7 @@ const fromHHMM = (s: string) => {
 const SHARING: { value: SharedNode["sharing"]; name: string; hint: string }[] = [
   { value: "on", name: "Shared", hint: "Others can book its GPUs." },
   { value: "paused", name: "Paused", hint: "Running sessions finish, nothing new starts. Use it while you need the PC yourself." },
-  { value: "off", name: "Not shared", hint: "Running sessions stop now and their unused time is refunded." },
+  { value: "off", name: "Not shared", hint: "Running sessions finish first, then the computer is yours again. Nobody is cut off." },
 ];
 
 /** Shown when a shared PC runs older agent code than the website hands out. */
@@ -42,8 +42,6 @@ function SharedPc({ node, info, onSaved }: { node: SharedNode; info: ShareInfo; 
 
   const save = async (e: FormEvent) => {
     e.preventDefault();
-    if (sharing === "off" && node.running_now > 0 &&
-        !window.confirm(`${node.running_now} session(s) are running on this computer. Stop them now? Their unused time is refunded.`)) return;
     setBusy(true);
     setMsg(null);
     const body: Record<string, unknown> = { name, sharing, department_only: deptOnly };
@@ -64,6 +62,12 @@ function SharedPc({ node, info, onSaved }: { node: SharedNode; info: ShareInfo; 
     <div className="mypc">
       <div className="mypc__side">
       <Chassis node={node} />
+      {node.sharing !== "on" && node.running_now > 0 && (
+        <Notice kind="info">
+          {node.running_now === 1 ? "1 session is" : `${node.running_now} sessions are`} still running and will finish first; nothing new
+          starts. {node.returns_at ? `Your GPU is yours again by ${fmtWhen(node.returns_at)} at the latest.` : ""}
+        </Notice>
+      )}
       {node.agent_outdated && <UpdateBox info={info} />}
       <dl className="mypc__stats">
         <div><dt>Earned</dt><dd>{credits(node.earned)}</dd></div>

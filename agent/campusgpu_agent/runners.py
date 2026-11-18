@@ -19,7 +19,7 @@ from .config import AgentConfig
 PROTECTED_ENV = ("CUDA_", "NVIDIA_", "CAMPUSGPU_", "PYTHONUNBUFFERED")
 # Set by the server for parallel runs and split jobs (never by the user: the server drops user-given
 # CAMPUSGPU_* names), so they pass through. Everything else under a protected prefix is the agent's.
-SERVER_ENV = {"CAMPUSGPU_RUN_INDEX", "CAMPUSGPU_RUN_COUNT", "CAMPUSGPU_RUN_ARGS",
+SERVER_ENV = {"CAMPUSGPU_ATTEMPT", "CAMPUSGPU_RESUME", "CAMPUSGPU_RUN_INDEX", "CAMPUSGPU_RUN_COUNT", "CAMPUSGPU_RUN_ARGS",
               "CAMPUSGPU_SHARD_INDEX", "CAMPUSGPU_SHARD_COUNT"}
 DEFAULT_ALLOWED_IMAGES = ["pytorch/*", "tensorflow/*", "nvcr.io/nvidia/*", "python:*", "jupyter/*", "ubuntu:*",
                           "nvidia/cuda:*"]

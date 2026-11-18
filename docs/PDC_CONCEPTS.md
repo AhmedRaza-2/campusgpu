@@ -16,7 +16,7 @@ Useful for the report and the viva.
 | 7 | Scheduling: queue, priority, aging, EASY backfilling | "Waiting, expected in 12 min"; small jobs fill gaps | `scheduler_core.plan_queue`; `scheduling.schedule_queue` | `tools/simulate.py`, `test_scheduler_core.py` |
 | 8 | Load balancing | Work is spread over PCs (or packed) | `scheduler_core.find_placement` (`least_loaded` / `pack`) | `test_parallel_runs_spread_over_gpus_of_several_pcs` |
 | 9 | Fault tolerance: lost PC | Refund; reservations move to a healthy PC | `controller.handle_unavailable_nodes`; `scheduling.migrate_reservations` | `test_node_failure_mid_job_fails_and_refunds`, `test_reservation_is_migrated_to_a_healthy_node` |
-| 10 | Re-execution of lost tasks (MapReduce style) | A part whose PC died re-runs elsewhere on the same slice | `parallel.retry_lost_parts`; `parallel.current_parts` | `test_part_lost_with_its_pc_is_rerun_elsewhere_on_the_same_slice`; e2e `test_part_lost_with_a_crashed_pc_is_rerun_and_counted_once` |
+| 10 | Re-execution of lost tasks (MapReduce style) | A job whose PC died continues on another GPU by itself, a split part on the same slice | `parallel.retry_lost_parts`; `parallel.current_parts` | `test_part_lost_with_its_pc_is_rerun_elsewhere_on_the_same_slice`; e2e `test_part_lost_with_a_crashed_pc_is_rerun_and_counted_once` |
 | 11 | Reliable delivery, at-most-once execution | Results are never lost or doubled after a restart | `jobs.JobManager.finish` / `flush_outbox` (persisted outbox); `jobs.JobManager._load_state` | `test_agent_enforces_hard_deadline_without_server` |
 | 12 | Task parallelism (parameter sweep) | "Try several settings at once" | `routes_bookings._create_runs` | e2e `test_sweep_runs_in_parallel_on_two_lab_pcs` |
 | 13 | Data parallelism across PCs (scatter / gather) | "Split the work across several GPUs", one merged download | `routes_bookings._create_runs(split=True)`; `routes_bookings._gather` | e2e `test_split_job_gives_each_part_its_own_slice` |
@@ -26,6 +26,8 @@ Useful for the report and the viva.
 | 17 | Isolation, resource partitioning | A job sees only its own GPUs | `runners.py` (`CUDA_VISIBLE_DEVICES`, `docker --gpus`); `winjob.py` | e2e `test_two_gpu_job_sees_both_devices` |
 | 18 | Fairness, admission control, reclaiming idle resources | Open-booking limit; unused sessions are released | `scheduling.validate`; `controller.reclaim_idle` | `test_idle_session_is_warned_then_released_with_refund` |
 | 19 | Atomic transactions on shared money | Credits never spent twice; owner paid exactly once | `ledger.post`; `lifecycle.pay_owner` | `test_owner_earns_a_share_of_what_was_really_paid` |
+| 28 | Connection draining (graceful decommission) | An owner who stops sharing never cuts a running session: it finishes, then the PC is the owner's | `routes_share.edit_node`; `serializers.node_dict` (`draining`) | `test_owner_stopping_sharing_never_cuts_a_running_session`, `test_reservations_move_when_the_owner_takes_the_pc_back_or_are_cancelled_with_a_refund` |
+| 29 | Checkpoint and restart | A job that saves its progress continues where the lost GPU stopped | `jobs.Job.save_checkpoint`, `routes_agent.put_checkpoint` / `get_checkpoint`, `parallel.resume_source` | e2e `test_job_continues_on_the_other_computer_from_its_checkpoint`, `test_a_third_attempt_restores_the_last_checkpoint_that_exists` |
 | 20 | Scalability, measured | 50 PCs / 151 GPUs on one small server | `tools/loadtest.py` | [results/load_test.md](results/load_test.md) |
 | 21 | Fair-share scheduling between departments (Slurm-style, decayed usage) | When the pool is full, the department that used less recently goes first | `fairshare.standings`, `fairshare.bonuses`; `scheduler_core.order_queue` (`bonus`) | `test_department_that_used_less_goes_first_when_the_pool_is_full`, `test_fairshare_factor_and_decay` |
 | 22 | Exactly-once under concurrency (compare-and-set) | Five reviewers click Approve at once: paid once | `credits._claim` (`UPDATE ... WHERE status = 'pending'`), `credits.decide` | `test_many_reviewers_approving_at_once_pay_exactly_once`, `test_compare_and_set_refuses_a_stale_approval` |
@@ -214,7 +216,7 @@ Three ways a user gets parallelism without writing any cluster code:
 | Credits spent twice | Balance changes are single atomic `UPDATE ... WHERE balance >= x` statements | `ledger.post` |
 | **Booked but not used** | The agent reports GPU utilization every 5 s. Below 5 % for 20 min the user is warned (deadline shown, "I'm still using it" resets it). After 30 min the session is released and the unused time refunded, so the GPU goes to the queue | `controller.reclaim_idle`; `test_idle_session_is_warned_then_released_with_refund` |
 | Owner wants the PC back at certain hours | Unshared hours are injected into the scheduler as **busy intervals**, so the same overlap check that prevents double booking also enforces them | `scheduling.off_hours`; `test_sharing_hours_are_enforced_by_the_scheduler` |
-| Owner pauses or removes a PC mid-session | Pause: running sessions continue, reservations migrate. Remove: sessions stop with a refund | `routes_share.edit_node`; `test_pause_*`, `test_stop_sharing_*` |
+| Owner pauses or removes a PC mid-session | Both **drain**: the running session always finishes, nothing new starts, reservations move to other PCs (or are cancelled with a full refund when none is free) | `routes_share.edit_node`; `test_pause_*`, `test_owner_stopping_sharing_never_cuts_a_running_session` |
 | Paying the owner exactly once | The owner's share is posted in the same transaction that settles the user's refund, on the amount really paid; nothing when the PC dropped out | `lifecycle.pay_owner`; `test_owner_earns_*` |
 
 **A deadlock the parallel-runs test found.** The result-upload endpoint was `async` and touched
@@ -226,10 +228,12 @@ about 1 in 2 times before it.
 
 ## 12. Fault-tolerant parallel jobs and measuring the speed-up
 
-**Re-execution of lost parts.** A sweep or split job is a group of independent parts. If a part's
-PC goes offline, or its agent is closed, the part did not fail because of the user's program. So
-the controller books the same part again (same command, same `CAMPUSGPU_SHARD_INDEX`) on any free
-GPU. This is how MapReduce handles a dead worker: re-run its map task somewhere else.
+**Automatic continuation of lost jobs.** If a job's PC goes offline, or its agent is closed, the job
+did not fail because of the user's program. So the controller books the same job again (same
+command; for a split job the same `CAMPUSGPU_SHARD_INDEX`) on any free GPU. This is how MapReduce
+handles a dead worker (re-run its map task somewhere else) and how HPC schedulers requeue a job
+whose node failed. It applies to every script job, a single one as well as the parts of a split or
+sweep job; JupyterLab sessions are not re-run (nobody is on the other end) and are refunded.
 
 - Only infrastructure failures are retried (`parallel.lost_to_infrastructure`). A part whose
   program exits with an error is not, because deterministic code would fail again.
@@ -266,7 +270,37 @@ a third PC: 1.4x speed-up, 70 % efficiency, 4 s of wasted GPU time.
   one real agent in the middle of its part and checks that all 8 items appear exactly once in the
   merged result.
 
-## 13. A university: departments, credits and fair share
+## 13. Never cutting a session off, and continuing from a checkpoint
+
+**Connection draining.** Taking a computer out of service must not hurt the work already on it.
+"Paused" and "Not shared" (and an admin's maintenance mode) both mean: nothing new is placed on the
+computer, bookings that have not started move to another computer, and the session that is running
+**finishes**. Only then is the computer the owner's again. The same idea as cordon-and-drain in
+Kubernetes or draining a node in Slurm. Reservations that cannot move (no other GPU is free at that
+time) are cancelled at once with a full refund, so the user finds out now and not at the start time.
+The pool page shows such a computer as "Finishing the last session", and the owner sees when it is
+free at the latest. The one thing an owner cannot do is stop someone else's job: that is what keeps
+the promise a booking makes. (Admins can still stop a session, for abuse.)
+
+**Checkpoint and restart.** The classic HPC answer to a failing node. While a script runs, the agent
+keeps a copy of its output folder on the server (a zip, only the newest copy, only when the files
+have stopped changing for 2 s so a checkpoint written in several files is never copied half done,
+up to 200 MB), and once more when the agent is stopped. The automatic re-run starts with that folder
+restored, `CAMPUSGPU_RESUME=1` and `CAMPUSGPU_ATTEMPT=n`, so a script that saves checkpoints in its
+output folder continues where the old GPU stopped. If the second attempt dies before saving
+anything, the third restores the first attempt's checkpoint (`parallel.resume_source`). Only the
+time still left of the booking is booked again, and the user never pays twice: what the lost
+attempt cost is refunded before the new one is charged. The re-run is queued as if it had already
+waited 30 minutes, and only losses of the last 30 minutes are ever re-run (history is left alone).
+
+**A bug the real-agent test found.** On Windows, a plain `open()` while the agent copied the output
+folder made the user's own `os.replace(tmp, "progress.txt")` fail with "Access is denied", so the
+agent's helper crashed the user's program in about 1 run in 3. The copy now opens files with
+`FILE_SHARE_READ | WRITE | DELETE` (`jobs.open_shared`), which never blocks the writer. The test
+copies the folder every 0.3 s while the script saves every 0.5 s: 6 passes in a row, 4 failures out
+of 6 before.
+
+## 14. A university: departments, credits and fair share
 
 The pool is a shared resource of a whole university, so it needs the university's structure:
 departments with managers and budgets, and rules for sharing GPU time between departments.
@@ -334,7 +368,7 @@ the list automatically (`prices.refresh_node` on every heartbeat and on every pr
 eligible for other people's requests (`scheduler_core.allowed`), so the same placement, queue and
 failover code respects it everywhere: owners and admins can always use it.
 
-## 14. Viva demo in five minutes
+## 15. Viva demo in five minutes
 
 1. `python scripts/demo.py --fresh --seed`, then open http://localhost:8000 as `admin@uni.edu`. The
    GPU pool shows three lab PCs with live load, and the LED strip in the header shows every GPU.
@@ -347,5 +381,8 @@ failover code respects it everywhere: owners and admins can always use it.
 7. Credits: as a student ask for 300 credits; as the department's manager approve 250. Open
    Admin > Credit requests > *Run the check*: every check is OK. Then run
    `pytest tests/test_university.py -k "exactly_once or overdraw"` to show the five-way race.
-8. Split a job into 2 parts on two PCs and close one agent mid-run. The part re-runs on another PC,
+8. Run a script that saves progress in `output/` on one PC, then close that agent. The job
+   continues on the other PC from its checkpoint, and the credits show one run, not two. Then
+   switch a PC with a running session to "Not shared": the session finishes, nothing is cut off.
+9. Split a job into 2 parts on two PCs and close one agent mid-run. The part re-runs on another PC,
    the download still has every item once, and the group page shows the speed-up and the wasted time.

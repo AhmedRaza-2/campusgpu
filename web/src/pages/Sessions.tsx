@@ -300,6 +300,19 @@ export function SessionDetail() {
       {b.group_id && (
         <p className="small">This is one of several parallel runs. <Link to={`/runs/${b.group_id}`}>See all runs</Link></p>
       )}
+      {b.attempt > 1 && (
+        <Notice kind="info">
+          The computer this session started on went away, so it continues on another GPU (attempt {b.attempt}).
+          {b.command ? " It starts from the last checkpoint your script saved in the output folder, if it saved one." : ""}
+          {" "}What the earlier attempt cost was paid back, so you pay for one run.{" "}
+          {b.retry_of && <Link to={`/sessions/${b.retry_of}`}>See the earlier attempt</Link>}
+        </Notice>
+      )}
+      {b.retried_by && (
+        <Notice kind="info">
+          This computer went away, so the job was moved to another GPU. <Link to={`/sessions/${b.retried_by}`}>Follow it there</Link>
+        </Notice>
+      )}
       {b.status === "running" && b.idle_release_at && (
         <Notice kind="warn">
           Your GPU has not been used for a while. The session will be released at {fmtTime(b.idle_release_at)} so others can use

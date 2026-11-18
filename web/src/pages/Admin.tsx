@@ -97,7 +97,7 @@ function OverviewTab() {
           <div><dt>Credits earned, 7 days</dt><dd>{o.revenue_7d}</dd></div>
           <div>
             <dt>Waiting for approval</dt>
-            <dd>{o.users.pending > 0 ? <Link to="/admin?tab=people">{o.users.pending} people</Link> : "Nobody"}</dd>
+            <dd>{o.users.pending > 0 ? <Link to="/admin?tab=people">{o.users.pending} {o.users.pending === 1 ? "person" : "people"}</Link> : "Nobody"}</dd>
           </div>
         </dl>
       )}
@@ -302,6 +302,7 @@ function PeopleTab() {
 
   return (
     <>
+      <AccessRequests onDone={users.reload} />
       <div className="row row--end">
         <label className="field">
           <span className="field__label">Search</span>
@@ -378,6 +379,46 @@ function PeopleTab() {
         A manager hands out their department's budget and answers its members' credit requests. A credit line lets someone go below zero up to that amount.
       </p>
     </>
+  );
+}
+
+/* ---------- access requests: nobody signs up alone, an admin lets people in ------------------------------- */
+function AccessRequests({ onDone }: { onDone: () => void }) {
+  const pending = usePoll(() => api.get<Me[]>("/api/admin/users?status=pending"), 15000);
+  const [error, setError] = useState<string | null>(null);
+  const decide = async (u: Me, approve: boolean) => {
+    if (!approve && !window.confirm(`Decline ${u.name || u.email}? They will not be able to sign in.`)) return;
+    setError(null);
+    try {
+      await api.patch(`/api/admin/users/${u.id}`, { status: approve ? "active" : "blocked" });
+      pending.reload();
+      onDone();
+    } catch (e) {
+      setError(errorText(e));
+    }
+  };
+  if (!pending.data || pending.data.length === 0) return null;
+  return (
+    <section className="section access-requests" aria-labelledby="access-title">
+      <h2 className="section__title" id="access-title">Waiting for approval ({pending.data.length})</h2>
+      {error && <Notice kind="error">{error}</Notice>}
+      <ul className="requests">
+        {pending.data.map((u) => (
+          <li key={u.id} className="request request--access">
+            <div className="request__who">
+              <strong>{u.name || u.email}</strong>
+              <span className="table__sub">{u.email}, {u.department ? u.department.name : "no department"}, asked {fmtWhen(u.created_at)}</span>
+            </div>
+            <p className="request__reason">{u.signup_note || <span className="muted">No reason given.</span>}</p>
+            <div className="actions">
+              <button type="button" className="btn btn--primary btn--small" onClick={() => decide(u, true)}>Approve</button>
+              <button type="button" className="btn btn--ghost btn--small" onClick={() => decide(u, false)}>Decline</button>
+            </div>
+          </li>
+        ))}
+      </ul>
+      <p className="small muted">Approved people get the welcome credits and can sign in at once. Declined people cannot sign in or ask again.</p>
+    </section>
   );
 }
 

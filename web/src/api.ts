@@ -17,6 +17,7 @@ export interface Me {
   sign_in?: "google" | "password" | "";
   department: DeptBrief | null;
   is_manager: boolean;
+  signup_note?: string;
 }
 
 export interface DeptBrief { id: number; name: string; code: string }
@@ -27,6 +28,7 @@ export interface AuthConfig {
   dev_login: boolean;
   dev_login_key_required: boolean;
   password_login: boolean;
+  access_requests: boolean;
   invite_key_required: boolean;
   allow_external: boolean;
   allow_all: boolean;
@@ -71,6 +73,7 @@ export interface NodeInfo {
   rate_mode: "auto" | "manual";       // auto = the price of its GPU model
   department: DeptBrief | null;       // only this department may use it
   usable: boolean;                    // may I book it?
+  draining?: boolean;                 // not bookable any more, finishing the session that is running
   hostname?: string;
   os?: string;
   agent_version?: string;
@@ -165,6 +168,7 @@ export interface CodeInfo {
 export interface CodeStatus { status: "waiting" | "connected" | "expired"; node: NodeInfo | null }
 
 export interface SharedNode extends NodeInfo {
+  returns_at: string | null;          // when the last running session ends at the latest
   sharing: "on" | "paused" | "off";
   earned: number;
   sessions_served: number;

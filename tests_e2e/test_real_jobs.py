@@ -124,8 +124,11 @@ def test_network_partition_refunds_then_agent_cleans_up(live):
     assert lost["refunded"] == lost["price"]                  # barely ran -> full refund
     assert h.agent.jobs.jobs, "job keeps running locally during the partition"
     h.agent.client.heartbeat = real                           # cable back
-    wait_for(lambda: not h.agent.jobs.jobs, 20, desc="agent stops the job the server no longer wants")
-    assert u.get("/api/wallet").json()["balance"] == 500
+    wait_for(lambda: b["id"] not in h.agent.jobs.jobs, 20, desc="agent stops the job the server no longer wants")
+    # the server continued the job as a new attempt (the only computer is back), and the user pays once
+    new = wait_for(lambda: next((x for x in u.get("/api/bookings").json() if x["attempt"] == 2 and x["status"] == "running"), None),
+                   40, desc="the job continues as a new attempt")
+    assert new["retry_of"] == b["id"] and u.get("/api/wallet").json()["balance"] == 500 - new["price"]
 
 
 def test_agent_enforces_hard_deadline_without_server(tmp_path, monkeypatch):

@@ -287,6 +287,35 @@ Who does what after this phase:
 the same moment), all earlier tests pass, the screens are checked at desktop and phone width, and
 the hosted site runs the new version.
 
+### Phase 13 - Landing page and approved-only access  `[x]`
+
+- **13a. Access by approval only** `[x]`: no self sign-up. New people send an access request
+  (name, email, password, department, reason); an admin approves (welcome credits) or declines it
+  under Admin > People. Pending and declined people cannot sign in; people on the admin list are let
+  in at once. Google sign-in on the public site follows the same rule. The invite key is no longer used.
+- **13b. Landing page** `[x]`: what it is, how it works, who it is for, what is under the hood, and
+  the sign-in / request form, with a CSS-only 3D model of the cluster (jobs travel from the
+  scheduler to GPUs that light up; pause button; still under reduced motion).
+- **13c. One colour system** `[x]`: 60 lab grey, 30 circuit-board green (header, hero, panels),
+  10 signal amber (primary actions, the lit GPU). Dashboards take it through the shared tokens
+  only; no page structure changed. Checked against the Vercel web interface guidelines.
+- Backup before this phase: git tag `backup/before-redesign-2026-11-18` and branch
+  `backup/before-redesign`.
+
+### Phase 14 - Nobody is cut off, jobs continue by themselves  `[x]`
+
+- **14a. Owners drain, never cut off** `[x]`: "Not shared" and "Paused" let the running session
+  finish and then give the computer back; reservations that cannot move are cancelled with a full
+  refund; the pool shows "Finishing the last session".
+- **14b. Automatic continuation for every script job** `[x]`: a job whose computer shuts down or drops
+  out is booked again on another GPU (single scripts too, not only parts of a split job), the user is
+  never charged twice, and the re-run keeps its place in the queue. JupyterLab sessions are refunded.
+- **14c. Checkpoint hand-over** `[x]`: the agent keeps the output folder on the server while the job
+  runs and when it is stopped; the re-run restores it (`CAMPUSGPU_RESUME`, `CAMPUSGPU_ATTEMPT`) and
+  books only the time that is left.
+- Found by the real-agent test and fixed: the checkpoint copy could make a script's own
+  `os.replace` fail on Windows (files are now read without blocking the writer).
+
 ## 6. Risks & how we handle them
 
 | Risk | Handling |
@@ -307,6 +336,11 @@ the hosted site runs the new version.
 ## 8. Outcome (built and tested)
 
 All phases are built. Evidence:
+
+- Phase 14 (2026-11-18): the real-agent test stops a computer in the middle of a job; the job
+  finishes on the other computer from its checkpoint (resumed from a step above 0), the lost attempt
+  is refunded and the user pays for one run. 6 passes in a row with the copy running 3x more often
+  than in real use; the same test failed 4 times out of 6 before the Windows file-sharing fix.
 
 - Phase 12 (2026-11-16): 160 server tests (20 new in `test_university.py`) and 13 end-to-end
   tests pass. The new tests cover department choice and managers, requests paid from the department
