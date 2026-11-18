@@ -17,3 +17,6 @@ tools/bin/
 campusgpu-key.pem
 id_rsa
 id_rsa.pub
+
+# Private handover for a new Claude chat (contains an SSH key)
+CLAUDE_HANDOVER_PRIVATE.md
