@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CampusGPU: the story</title>
+<style>
+@font-face { font-family: "Barlow"; font-weight: 400; src: url("fonts/barlow-latin-400-normal.woff2") format("woff2"); }
+@font-face { font-family: "Barlow"; font-weight: 600; src: url("fonts/barlow-latin-600-normal.woff2") format("woff2"); }
+@font-face { font-family: "Barlow Semi Condensed"; font-weight: 600; src: url("fonts/barlow-semi-condensed-latin-600-normal.woff2") format("woff2"); }
+@font-face { font-family: "Barlow Semi Condensed"; font-weight: 700; src: url("fonts/barlow-semi-condensed-latin-700-normal.woff2") format("woff2"); }
+
+:root {
+  --paper: #f6f9f8; --panel: #ffffff; --ink: #0a1a17; --ink-2: #26332f; --rule: #cfd9d5; --grey: #9aa8a3;
+  --brand: #0f3b34; --brand-2: #17493f; --accent: #f2a93b; --free: #1e9c78; --bad: #c8412b; --skin: #d9a273;
+  --display: "Barlow Semi Condensed", "Barlow", system-ui, sans-serif; --text: "Barlow", system-ui, sans-serif;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: #0a1a17; overflow: hidden; }
+body { font-family: var(--text); color: var(--ink); }
+/* always centred in the window and scaled to fit, whatever its size */
+.stage { width: 1920px; height: 1080px; position: fixed; left: 50%; top: 50%; background: var(--paper); overflow: hidden; transform-origin: center center; transform: translate(-50%, -50%); }
+
+/* ---------- scenes ---------- */
+.scene { position: absolute; inset: 0; opacity: 0; visibility: hidden; transition: opacity .45s ease, visibility .45s; }
+.scene.active { opacity: 1; visibility: visible; }
+.cap { position: absolute; left: 96px; top: 64px; right: 96px; }
+.cap h2 { font: 700 88px/1.02 var(--display); letter-spacing: -.012em; color: var(--brand); margin: 0; }
+.cap p { font: 400 40px/1.3 var(--text); color: var(--ink-2); margin: 14px 0 0; max-width: 1500px; }
+.cap em { font-style: normal; font-weight: 600; color: var(--ink); }
+.floor { position: absolute; left: 0; right: 0; bottom: 0; height: 190px; background: #e7eeeb; }
+
+/* ---------- parts ---------- */
+.student { position: absolute; width: 330px; height: 460px; }
+.laptop { position: absolute; width: 760px; }
+.laptop .screen { height: 440px; background: #fff; border: 14px solid var(--ink); border-bottom-width: 14px; border-radius: 22px 22px 0 0; overflow: hidden; position: relative; }
+.laptop .base { height: 26px; background: var(--ink); border-radius: 0 0 30px 30px; margin: 0 -56px; }
+.win { height: 100%; display: flex; flex-direction: column; }
+.bar { height: 46px; background: #e3eae7; display: flex; align-items: center; gap: 9px; padding: 0 16px; font: 600 22px var(--text); color: var(--ink-2); flex: none; }
+.bar i { width: 14px; height: 14px; border-radius: 50%; background: #b8c4bf; }
+.bar span { margin-left: 10px; }
+.wbody { padding: 24px 30px; font: 400 27px/1.35 var(--text); flex: 1; position: relative; }
+.pbar { height: 28px; border-radius: 14px; background: #dfe7e4; overflow: hidden; margin: 14px 0 10px; }
+.pbar b { display: block; height: 100%; width: 100%; background: var(--free); border-radius: 14px; transform-origin: left; transform: scaleX(var(--to, 1)); }
+.pct { font: 600 26px var(--text); color: var(--ink-2); }
+.chart { width: 100%; height: 110px; margin-top: 8px; }
+.chart path { fill: none; stroke: var(--brand-2); stroke-width: 5; stroke-linecap: round; stroke-dasharray: 1; stroke-dashoffset: 0; }
+
+.bubble { position: absolute; background: #fff; border: 3px solid var(--ink); border-radius: 22px; padding: 12px 24px; font: 600 34px var(--text); color: var(--ink); white-space: nowrap; }
+.bubble::after { content: ""; position: absolute; left: 50px; bottom: -20px; width: 28px; height: 28px; background: #fff; border-right: 3px solid var(--ink); border-bottom: 3px solid var(--ink); transform: rotate(45deg) skew(8deg, 8deg); }
+
+.pc { position: relative; width: 150px; height: 130px; }
+.pc .mon { position: absolute; left: 0; top: 0; width: 100px; height: 68px; border: 5px solid var(--ink); border-radius: 9px; background: #dfe7e4; }
+.pc .stand { position: absolute; left: 38px; top: 68px; width: 24px; height: 18px; background: var(--ink); }
+.pc .stand::after { content: ""; position: absolute; left: -16px; top: 18px; width: 56px; height: 8px; background: var(--ink); border-radius: 4px; }
+.pc .tower { position: absolute; right: 0; top: 4px; width: 42px; height: 96px; border: 5px solid var(--ink); border-radius: 9px; background: #fff; }
+.pc .gpu { position: absolute; left: 7px; bottom: 10px; width: 20px; height: 16px; border-radius: 4px; background: var(--grey); }
+.pc.free .gpu { background: var(--free); }
+.pc.run .gpu { background: var(--accent); box-shadow: 0 0 0 5px rgba(242, 169, 59, .3); }
+.pc .z { position: absolute; right: -6px; top: -30px; font: 700 30px var(--display); color: var(--grey); opacity: .9; animation: bob 2.4s ease-in-out infinite; }
+.pc .z:nth-child(n) { animation-delay: var(--d, 0s); }
+
+.hub { position: absolute; width: 250px; height: 250px; border-radius: 34px; background: var(--brand); color: #fff; display: grid; place-items: center; align-content: center; gap: 14px; box-shadow: 0 18px 40px rgba(15, 59, 52, .35); }
+.hub .mark { display: grid; grid-template-columns: repeat(2, 36px); gap: 9px; padding: 14px; background: #0a2c27; border-radius: 16px; }
+.hub .mark i { width: 36px; height: 36px; border-radius: 8px; background: var(--free); }
+.hub .mark i:nth-child(2) { background: var(--accent); }
+.hub b { font: 700 40px var(--display); letter-spacing: .01em; }
+
+.tag { position: absolute; padding: 18px 28px; background: #fff; border: 3px solid var(--ink); border-radius: 18px; font: 600 38px/1.15 var(--text); width: 430px; }
+.tag small { display: block; font: 400 28px var(--text); color: var(--ink-2); margin-top: 4px; }
+.tag.bad { border-color: var(--bad); }
+
+.sweat { position: absolute; fill: #8ecae6; }
+.mood-happy .m-sad, .mood-happy .b-sad { display: none; }
+.mood-sad .m-happy { display: none; }
+
+/* ---------- scene 5 and 6 ---------- */
+.cards { position: absolute; left: 96px; right: 96px; top: 330px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 36px; }
+.card { background: #fff; border: 3px solid var(--rule); border-top: 12px solid var(--accent); border-radius: 24px; padding: 34px 38px 38px; min-height: 400px; }
+.card svg { width: 110px; height: 110px; display: block; margin-bottom: 20px; }
+.card h3 { margin: 0 0 12px; font: 700 54px/1 var(--display); color: var(--brand); }
+.card p { margin: 0; font: 400 40px/1.28 var(--text); color: var(--ink); }
+.strip { position: absolute; left: 96px; right: 96px; bottom: 120px; background: var(--brand); color: #fff; border-radius: 20px; padding: 26px 40px; font: 600 40px/1.25 var(--text); display: flex; gap: 24px; align-items: center; }
+.strip i { width: 22px; height: 22px; border-radius: 5px; background: var(--accent); flex: none; box-shadow: 0 0 0 7px rgba(242, 169, 59, .3); }
+.final { position: absolute; inset: 0; display: grid; place-items: center; text-align: center; align-content: center; gap: 22px; }
+.final h2 { font: 700 150px/1 var(--display); color: var(--brand); margin: 0; }
+.final p { font: 600 52px var(--text); color: var(--ink-2); margin: 0; }
+.final .qr { width: 270px; height: 270px; padding: 14px; background: #fff; border: 3px solid var(--rule); border-radius: 20px; margin-top: 12px; }
+.final .qr svg { width: 100%; height: 100%; display: block; }
+
+/* ---------- animations (the resting state is the END of each animation, so reduced motion shows a finished picture) ---------- */
+@keyframes pop { from { opacity: 0; transform: translateY(30px) scale(.96); } }
+@keyframes fadein { from { opacity: 0; } }
+@keyframes grow { from { transform: scaleX(0); } }
+@keyframes draw { from { stroke-dashoffset: 1; } }
+@keyframes bob { 50% { transform: translateY(-14px); opacity: .45; } }
+@keyframes drop { from { transform: translateY(-6px); opacity: 0; } 30% { opacity: 1; } to { transform: translateY(54px); opacity: 0; } }
+@keyframes press { 40% { transform: scale(.93); } }
+@keyframes pulse { 50% { transform: scale(1.06); } }
+@keyframes toRun { from { background: var(--free); box-shadow: none; } }
+@keyframes cycle { 0%, 38% { background: var(--free); box-shadow: none; } 42%, 94% { background: var(--accent); box-shadow: 0 0 0 6px rgba(242, 169, 59, .35); } 100% { background: var(--free); box-shadow: none; } }
+.scene.active .pc .gpu.cyc { animation: cycle 9.6s 0s linear both; }
+@keyframes fly { 0% { transform: translate(var(--x0), var(--y0)); opacity: 0; } 10% { opacity: 1; } 88% { opacity: 1; } 100% { transform: translate(var(--x1), var(--y1)); opacity: 0; } }
+@keyframes shake { 20%, 60% { transform: translateX(-8px); } 40%, 80% { transform: translateX(8px); } }
+
+.scene.active .a { animation: var(--an) var(--du, .6s) var(--de, 0s) ease-out backwards; }
+.scene.active .a.loop { animation-iteration-count: infinite; animation-fill-mode: none; }
+.pop { --an: pop; } .fade { --an: fadein; } .gr { --an: grow; } .dr { --an: draw; } .pr { --an: press; } .pu { --an: pulse; } .sh { --an: shake; } .rn { --an: toRun; }
+.pk { position: absolute; width: 26px; height: 26px; margin: -13px 0 0 -13px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 9px rgba(242, 169, 59, .3); left: 0; top: 0; opacity: 0; }
+.scene.active .pk { animation: fly var(--du, 1s) var(--de, 0s) ease-in-out both; }
+
+/* ---------- controls ---------- */
+.ctl { position: absolute; left: 0; right: 0; bottom: 22px; display: flex; justify-content: center; align-items: center; gap: 12px; opacity: .55; transition: opacity .2s; z-index: 9; }
+.ctl:hover, .ctl:focus-within { opacity: 1; }
+.ctl button { font: 600 22px var(--text); color: var(--ink); background: #fff; border: 2px solid var(--rule); border-radius: 12px; padding: 8px 18px; cursor: pointer; }
+.ctl button:hover { border-color: var(--ink); }
+.ctl button:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+.dots { display: flex; gap: 10px; margin: 0 14px; }
+.dots button { width: 22px; height: 22px; padding: 0; border-radius: 50%; background: #cfd9d5; border: 0; }
+.dots button[aria-current="true"] { background: var(--brand); width: 54px; border-radius: 12px; }
+body.idle .ctl, body.idle .hint { opacity: 0; }
+body.idle { cursor: none; }
+.hint { position: absolute; left: 40px; bottom: 30px; font: 400 20px var(--text); color: #5b6964; z-index: 9; }
+body.paused .scene * { animation-play-state: paused !important; }
+@media (prefers-reduced-motion: reduce) { .scene.active .a, .scene.active .pk, .pc .z { animation: none !important; } .pk { display: none; } }
+</style>
+</head>
+<body>
+<div class="stage" id="stage">
+  <div id="scenes"></div>
+  <div class="hint">Arrow keys: step &nbsp;·&nbsp; P: pause &nbsp;·&nbsp; F: full screen</div>
+  <div class="ctl" role="group" aria-label="Story controls">
+    <button id="bBack" type="button">Back</button>
+    <button id="bPlay" type="button" aria-pressed="false">Pause</button>
+    <button id="bNext" type="button">Next</button>
+    <div class="dots" id="dots"></div>
+    <button id="bFull" type="button">Full screen</button>
+  </div>
+</div>
+
+<script>
+/* ---------------------------------------------------------------------------------------------
+   Edit the words here. Seconds = how long a scene stays before it moves on by itself.
+--------------------------------------------------------------------------------------------- */
+const COPY = {
+  s1: { h: "A student needs a GPU.", p: "To train a model for a project.", say: "Train my model.", sec: 9 },
+  s2: { h: "Free cloud GPUs run out.", p: "The limit hits in the middle of training. More GPU means paying.", sec: 13 },
+  s3: { h: "Meanwhile, the lab GPUs sit idle.", p: "Lakhs of rupees per lab, crores across the university. Idle most of the day.", sec: 12 },
+  s4: { h: "CampusGPU puts them to work.", p: "Idle lab and personal GPUs become <em>one pool</em>. The student books one in a click.", sec: 14 },
+  s5: { h: "Everyone gains.", sec: 12,
+        cards: [["Students", "A GPU when they need it. No cloud bill."], ["University", "Hardware already bought, finally used."], ["GPU owners", "Share a PC, earn credits."]],
+        strip: "If a computer drops out, the job moves to another GPU." },
+  s6: { h: "Now, the live demo.", url: "campusgpu-ahmed1110.centralindia.cloudapp.azure.com", sec: 60 }
+};
+
+const STUDENT = (mood, extra = "") => `
+<svg class="student mood-${mood}" ${extra} viewBox="0 0 330 460" aria-hidden="true">
+  <rect x="70" y="170" width="22" height="170" rx="10" fill="#cfd9d5"/><rect x="70" y="322" width="190" height="20" rx="10" fill="#cfd9d5"/>
+  <rect x="150" y="340" width="12" height="90" fill="#9aa8a3"/><ellipse cx="156" cy="440" rx="74" ry="10" fill="#9aa8a3"/>
+  <path d="M120 318 L250 318 L252 408" fill="none" stroke="#26332f" stroke-width="38" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="234" y="402" width="56" height="22" rx="10" fill="#0a1a17"/>
+  <rect x="96" y="150" width="104" height="180" rx="44" fill="#17493f"/>
+  <rect x="138" y="116" width="28" height="44" rx="10" fill="#d9a273"/>
+  <circle cx="152" cy="86" r="46" fill="#d9a273"/>
+  <path d="M104 88 C100 40 146 26 192 54 C168 52 148 58 134 76 C126 86 116 90 104 88Z" fill="#1c1c1c"/>
+  <circle cx="178" cy="88" r="5.5" fill="#0a1a17"/>
+  <path class="m-happy" d="M168 110 q13 11 26 0" stroke="#0a1a17" stroke-width="4.5" fill="none" stroke-linecap="round"/>
+  <path class="m-sad" d="M168 118 q13 -11 26 0" stroke="#0a1a17" stroke-width="4.5" fill="none" stroke-linecap="round"/>
+  <path class="b-sad" d="M166 70 l24 -9" stroke="#0a1a17" stroke-width="4.5" stroke-linecap="round"/>
+  <path d="M168 178 L252 234" stroke="#17493f" stroke-width="30" stroke-linecap="round"/><circle cx="260" cy="240" r="15" fill="#d9a273"/>
+</svg>`;
+const SWEAT = (x, y, d) => `<svg class="sweat a loop" style="left:${x}px;top:${y}px;--an:drop;--du:1.6s;--de:${d}s" width="26" height="36" viewBox="0 0 26 36" aria-hidden="true"><path d="M13 0 C20 12 26 18 26 24 a13 13 0 0 1 -26 0 C0 18 6 12 13 0Z"/></svg>`;
+const LAPTOP = (inner, x, y) => `<div class="laptop" style="left:${x}px;top:${y}px"><div class="screen">${inner}</div><div class="base"></div></div>`;
+const WIN = (title, body) => `<div class="win"><div class="bar"><i></i><i></i><i></i><span>${title}</span></div><div class="wbody">${body}</div></div>`;
+const PC = (state, d = 0, cyc = false) => `<div class="pc ${state}"><div class="mon"></div><div class="stand"></div><div class="tower"><i class="gpu${cyc ? " cyc" : ""}"></i></div>${state === "idle" ? `<b class="z" style="--d:${d}s">z</b>` : ""}</div>`;
+const CHART = (to) => `<svg class="chart" viewBox="0 0 400 110" preserveAspectRatio="none" aria-hidden="true"><path class="a dr" style="--du:${to}s" pathLength="1" d="M0 20 C40 30 70 60 110 70 S190 88 240 94 S330 100 400 102"/></svg>`;
+
+const scenes = [];
+
+/* 1: the need */
+scenes.push(`
+<div class="cap"><h2>${COPY.s1.h}</h2><p>${COPY.s1.p}</p></div>
+<div class="floor"></div>
+${STUDENT("happy", 'style="left:390px;top:470px"')}
+<div class="bubble a pop" style="left:330px;top:350px;--de:.5s">${COPY.s1.say}</div>
+${LAPTOP(WIN("train.py", `Training on GPU...<div class="pbar"><b class="a gr" style="--to:.55;--du:6s;--de:.8s"></b></div><div class="pct">epoch 12 of 30</div>${CHART(6)}`), 700, 470)}`);
+
+/* 2: the free cloud hits its limit */
+scenes.push(`
+<div class="cap"><h2>${COPY.s2.h}</h2><p>${COPY.s2.p}</p></div>
+<div class="floor"></div>
+${STUDENT("sad", 'style="left:150px;top:470px"')}
+<div class="a fade" style="--de:5s">${SWEAT(362, 500, 5.2)}${SWEAT(232, 520, 6)}</div>
+${LAPTOP(WIN("Free cloud notebook", `Training on GPU...<div class="pbar"><b class="a gr" style="--to:.62;--du:3.6s;--de:.4s"></b></div><div class="pct">epoch 19 of 30</div>${CHART(3.6)}
+  <div class="modal a pop" style="--de:4.4s;position:absolute;inset:40px 56px;background:#fff;border:4px solid var(--bad);border-radius:20px;box-shadow:0 20px 50px rgba(0,0,0,.25);display:grid;place-content:center;text-align:center;gap:10px">
+    <b style="font:700 44px var(--display);color:var(--bad)">Usage limit reached</b><span style="font:400 28px var(--text)">Try again later, or pay for more.</span></div>`), 470, 470)}
+<div class="tag bad a pop" style="left:1330px;top:470px;--de:6.2s">Free: limit reached<small>Training stops. Progress is stuck.</small></div>
+<div class="tag bad a pop" style="left:1330px;top:640px;--de:7.4s">Paid: costs money<small>Every extra hour is a bill.</small></div>`);
+
+/* 3: the idle lab */
+const labGrid = Array.from({ length: 15 }, (_, i) => `<div style="position:absolute;left:${(i % 5) * 230}px;top:${Math.floor(i / 5) * 215}px">${PC("idle", (i % 5) * .35 + Math.floor(i / 5) * .6)}</div>`).join("");
+scenes.push(`
+<div class="cap"><h2>${COPY.s3.h}</h2><p>${COPY.s3.p}</p></div>
+<div class="floor"></div>
+<div style="position:absolute;left:380px;top:390px;width:1160px;height:620px">${labGrid}</div>`);
+
+/* 4: CampusGPU connects them */
+const pool = [0, 1, 2].map(r => [0, 1, 2].map(c => `<div style="position:absolute;left:${c * 190}px;top:${r * 170}px">${PC("free", 0, r === 1 && c === 0)}</div>`).join("")).join("");
+scenes.push(`
+<div class="cap"><h2>${COPY.s4.h}</h2><p>${COPY.s4.p}</p></div>
+<div class="floor"></div>
+${STUDENT("happy", 'style="left:40px;top:470px;transform:scale(.8);transform-origin:top left"')}
+<div class="laptop" style="left:290px;top:520px;width:420px"><div class="screen" style="height:300px">${WIN("train.py", `<div class="a pr" style="--de:.9s;display:inline-block;background:var(--accent);padding:6px 20px;border-radius:10px;font:600 24px var(--text)">Run on CampusGPU</div><div class="pbar"><b class="a gr" style="--to:1;--du:5s;--de:3.6s"></b></div><div class="pct a fade" style="--de:8.8s;color:var(--free)">Done. Results ready.</div>`)}</div><div class="base" style="width:420px;height:20px;background:var(--ink);border-radius:0 0 24px 24px;margin:0 0 0 0"></div></div>
+<svg style="position:absolute;left:0;top:0" width="1920" height="1080" aria-hidden="true">
+  <g stroke="#9aa8a3" stroke-width="4" stroke-dasharray="10 10" fill="none"><path d="M722 640 H 846"/><path d="M1106 640 L1285 572"/><path d="M1106 640 L1285 640"/><path d="M1106 640 L1285 708"/></g>
+</svg>
+<div class="hub a pop" style="left:850px;top:515px;--de:.2s"><div class="mark"><i></i><i></i><i></i><i></i></div><b>CampusGPU</b></div>
+<div class="pk" style="--x0:722px;--y0:640px;--x1:850px;--y1:640px;--du:.9s;--de:1.8s"></div>
+<div class="pk" style="--x0:1106px;--y0:640px;--x1:1300px;--y1:640px;--du:.9s;--de:2.8s"></div>
+<div style="position:absolute;left:1290px;top:450px;width:570px;height:520px">${pool}</div>`);
+
+/* 5: benefits */
+const ICONS = [
+  `<svg viewBox="0 0 110 110" aria-hidden="true"><rect x="14" y="22" width="82" height="52" rx="8" fill="none" stroke="#0f3b34" stroke-width="7"/><rect x="4" y="82" width="102" height="10" rx="5" fill="#0f3b34"/><rect x="26" y="34" width="34" height="10" rx="4" fill="#f2a93b"/><rect x="26" y="52" width="52" height="10" rx="4" fill="#1e9c78"/></svg>`,
+  `<svg viewBox="0 0 110 110" aria-hidden="true"><path d="M10 40 L55 12 L100 40 Z" fill="#0f3b34"/><rect x="18" y="46" width="14" height="44" fill="#0f3b34"/><rect x="48" y="46" width="14" height="44" fill="#0f3b34"/><rect x="78" y="46" width="14" height="44" fill="#0f3b34"/><rect x="8" y="94" width="94" height="10" rx="4" fill="#f2a93b"/></svg>`,
+  `<svg viewBox="0 0 110 110" aria-hidden="true"><circle cx="55" cy="55" r="44" fill="#f2a93b"/><circle cx="55" cy="55" r="32" fill="none" stroke="#0f3b34" stroke-width="6"/><text x="55" y="66" text-anchor="middle" font-family="Barlow Semi Condensed" font-weight="700" font-size="34" fill="#0f3b34">cr</text></svg>`
+];
+scenes.push(`
+<div class="cap"><h2>${COPY.s5.h}</h2></div>
+<div class="cards">${COPY.s5.cards.map((c, i) => `<div class="card a pop" style="--de:${0.4 + i * 0.9}s">${ICONS[i]}<h3>${c[0]}</h3><p>${c[1]}</p></div>`).join("")}</div>
+<div class="strip a pop" style="--de:3.6s"><i></i>${COPY.s5.strip}</div>`);
+
+/* 6: demo */
+scenes.push(`
+<div class="final"><h2 class="a pop">${COPY.s6.h}</h2><p class="a pop" style="--de:.3s">${COPY.s6.url}</p><div class="qr a pop" style="--de:.6s"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 33 33" shape-rendering="crispEdges" class="segno"><path class="qrline" stroke="#0f3b34" d="M0 0.5h7m1 0h1m1 0h1m2 0h1m2 0h1m1 0h6m2 0h7m-33 1h1m5 0h1m1 0h6m2 0h3m3 0h3m1 0h1m5 0h1m-33 1h1m1 0h3m1 0h1m2 0h1m2 0h1m2 0h2m1 0h3m3 0h1m1 0h1m1 0h3m1 0h1m-33 1h1m1 0h3m1 0h1m1 0h1m2 0h2m1 0h2m1 0h1m1 0h2m1 0h1m3 0h1m1 0h3m1 0h1m-33 1h1m1 0h3m1 0h1m5 0h1m1 0h1m2 0h3m4 0h1m1 0h1m1 0h3m1 0h1m-33 1h1m5 0h1m2 0h2m1 0h3m1 0h1m1 0h2m1 0h2m1 0h1m1 0h1m5 0h1m-33 1h7m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h1m1 0h7m-25 1h3m1 0h1m4 0h4m1 0h1m1 0h1m-25 1h1m1 0h2m1 0h3m1 0h1m2 0h1m1 0h1m1 0h3m2 0h1m1 0h2m1 0h1m2 0h1m1 0h2m-32 1h2m1 0h2m1 0h1m2 0h1m5 0h1m1 0h4m1 0h1m2 0h2m1 0h2m1 0h1m-32 1h1m3 0h3m2 0h3m1 0h1m5 0h1m1 0h2m3 0h3m1 0h2m-33 1h2m2 0h1m2 0h2m2 0h5m3 0h1m2 0h1m4 0h1m1 0h1m1 0h2m-30 1h2m1 0h2m2 0h1m6 0h1m1 0h2m1 0h1m1 0h2m1 0h3m-27 1h1m4 0h3m1 0h2m3 0h1m1 0h1m4 0h1m2 0h1m1 0h1m1 0h1m-29 1h2m1 0h2m2 0h2m1 0h2m3 0h4m4 0h1m1 0h2m-28 1h2m1 0h1m4 0h7m1 0h1m2 0h2m2 0h2m2 0h2m-31 1h3m2 0h5m2 0h1m2 0h1m4 0h3m1 0h3m1 0h3m-30 1h1m1 0h3m1 0h1m2 0h3m2 0h2m1 0h1m1 0h1m2 0h4m1 0h2m2 0h1m-33 1h5m1 0h3m3 0h2m1 0h1m4 0h2m5 0h2m1 0h2m-32 1h2m2 0h1m3 0h1m3 0h1m4 0h2m1 0h1m1 0h5m1 0h1m3 0h1m-33 1h2m2 0h4m1 0h3m2 0h1m1 0h2m1 0h1m1 0h1m1 0h1m1 0h1m3 0h2m-31 1h2m1 0h2m3 0h1m1 0h2m4 0h1m1 0h6m2 0h1m2 0h1m2 0h1m-31 1h1m1 0h1m1 0h2m2 0h1m1 0h1m3 0h2m2 0h1m2 0h2m1 0h1m1 0h2m1 0h2m-32 1h3m3 0h1m1 0h7m2 0h1m1 0h1m1 0h2m2 0h2m1 0h1m2 0h1m-33 1h1m1 0h2m1 0h2m1 0h1m3 0h1m3 0h4m2 0h1m1 0h5m3 0h1m-25 1h1m1 0h2m1 0h3m2 0h2m2 0h3m3 0h2m1 0h1m-32 1h7m1 0h2m7 0h4m1 0h3m1 0h1m1 0h1m-29 1h1m5 0h1m1 0h1m1 0h1m3 0h2m2 0h1m1 0h2m1 0h2m3 0h3m1 0h1m-33 1h1m1 0h3m1 0h1m2 0h1m2 0h1m1 0h1m3 0h11m1 0h2m-32 1h1m1 0h3m1 0h1m1 0h1m1 0h1m2 0h3m7 0h1m3 0h1m2 0h1m1 0h1m-33 1h1m1 0h3m1 0h1m1 0h1m1 0h3m2 0h2m1 0h1m2 0h2m1 0h1m1 0h2m1 0h2m-31 1h1m5 0h1m2 0h7m1 0h2m1 0h1m1 0h4m1 0h2m3 0h1m-33 1h7m1 0h1m1 0h2m2 0h1m2 0h1m1 0h1m1 0h3m1 0h2m1 0h1m1 0h1"/></svg></div></div>`);
+
+/* ---------------------------------------------------------------------------------------------
+   Player: auto-advances, but a presenter can step or pause at any time.
+--------------------------------------------------------------------------------------------- */
+const stage = document.getElementById("stage"), holder = document.getElementById("scenes");
+const secs = [COPY.s1, COPY.s2, COPY.s3, COPY.s4, COPY.s5, COPY.s6].map(s => s.sec * 1000);
+const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
+let cur = -1, auto = !reduce && !/[?&]auto=0/.test(location.search), paused = false, timer = null, startedAt = 0, left = 0;
+
+holder.innerHTML = scenes.map((h, i) => `<section class="scene" aria-label="Scene ${i + 1} of ${scenes.length}">${h}</section>`).join("");
+const els = [...holder.children];
+const dots = document.getElementById("dots");
+dots.innerHTML = els.map((_, i) => `<button type="button" aria-label="Go to scene ${i + 1}"></button>`).join("");
+[...dots.children].forEach((b, i) => b.addEventListener("click", () => go(i)));
+
+function schedule(ms) {
+  clearTimeout(timer);
+  if (!auto || paused || cur >= els.length - 1) return;
+  startedAt = performance.now(); left = ms;
+  timer = setTimeout(() => go(cur + 1), ms);
+}
+function go(i) {
+  i = Math.max(0, Math.min(els.length - 1, i));
+  els.forEach((e, k) => { if (k !== i) e.classList.remove("active"); });
+  const e = els[i];
+  e.classList.remove("active"); void e.offsetWidth; e.classList.add("active");   // restart the animations
+  [...dots.children].forEach((b, k) => b.setAttribute("aria-current", k === i ? "true" : "false"));
+  cur = i;
+  schedule(secs[i]);
+}
+function setPlaying(on) {
+  paused = !on;
+  document.body.classList.toggle("paused", paused);
+  const b = document.getElementById("bPlay"); b.textContent = on ? "Pause" : "Play"; b.setAttribute("aria-pressed", String(paused));
+  if (on) schedule(Math.max(500, left || secs[cur])); else { clearTimeout(timer); left = Math.max(0, left - (performance.now() - startedAt)); }
+}
+document.getElementById("bBack").onclick = () => go(cur - 1);
+document.getElementById("bNext").onclick = () => go(cur + 1);
+document.getElementById("bPlay").onclick = () => setPlaying(paused);
+document.getElementById("bFull").onclick = () => (document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen());
+addEventListener("keydown", (e) => {
+  if (["ArrowRight", "PageDown", "Enter"].includes(e.key)) go(cur + 1);
+  else if (["ArrowLeft", "PageUp"].includes(e.key)) go(cur - 1);
+  else if (e.key === " " || e.key.toLowerCase() === "p") { e.preventDefault(); setPlaying(paused); }
+  else if (e.key.toLowerCase() === "f") document.getElementById("bFull").click();
+  else if (e.key.toLowerCase() === "r") go(0);
+});
+function fit() { stage.style.transform = "translate(-50%, -50%) scale(" + Math.min(innerWidth / 1920, innerHeight / 1080) + ")"; }
+addEventListener("resize", fit); fit();
+// First key press or click goes full screen (browsers only allow it after a gesture). Esc leaves it.
+let wentFull = false;
+function firstGesture() { if (wentFull) return; wentFull = true; if (!document.fullscreenElement && /[?&]full=0/.test(location.search) === false) document.documentElement.requestFullscreen?.().catch(() => {}); }
+addEventListener("keydown", firstGesture, { once: true }); addEventListener("pointerdown", firstGesture, { once: true });
+// Hide the controls and the cursor when the mouse has rested for a moment (a clean picture on the projector).
+let idleTimer = null;
+function wake() { document.body.classList.remove("idle"); clearTimeout(idleTimer); idleTimer = setTimeout(() => document.body.classList.add("idle"), 2500); }
+addEventListener("mousemove", wake); addEventListener("keydown", wake); wake();
+const want = parseInt((location.search.match(/[?&]scene=(\d+)/) || [])[1] || "1", 10) - 1;
+go(want);
+</script>
+</body>
+</html>
