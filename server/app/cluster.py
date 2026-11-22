@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import clock, events, prices, settings_store
+from . import events, prices, settings_store
 from .clock import iso
 from .models import LIVE, EnrollmentCode, Booking, Gpu, MetricSample, Node
 from .security import hash_token, new_token

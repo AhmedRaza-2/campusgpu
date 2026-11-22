@@ -3,7 +3,7 @@ import { Link, useNavigate } from "react-router-dom";
 import { api, Booking, errorText, Gpu, NodeInfo, Quote } from "../api";
 import { useAuth, useCluster } from "../App";
 import { Chassis, Empty, Notice, StatusChip } from "../components";
-import { credits, fmtDuration, fmtIn, fmtTime, fmtWhen, newRequestId, usePoll } from "../util";
+import { credits, cx, fmtDuration, fmtIn, fmtTime, fmtWhen, newRequestId, usePoll } from "../util";
 
 const QUICK_MINUTES = [30, 60, 120, 240];
 
@@ -52,7 +52,7 @@ function QuickStart() {
         <h2 className="section__title">Need a GPU right now?</h2>
         <p className="small">
           {quote?.ok
-            ? quote.queued ? "All GPUs are busy. You will join the queue and nothing is charged while you wait." : `A GPU is free: JupyterLab opens in your browser in a minute. Cost ${credits(quote.price)}.`
+            ? quote.queued ? "All GPUs are busy. You will join the queue and nothing is charged while you wait." : `A GPU is free. JupyterLab opens in your browser in about a minute, from anywhere: no need to go to the lab. Cost ${credits(quote.price)}.`
             : quote ? quote.message : "Checking what is free."}
         </p>
         {error && <Notice kind="error">{error}</Notice>}
@@ -107,22 +107,30 @@ export default function Pool() {
         <section className="mine" aria-label="Your open sessions">
           <h2 className="section__title">Your sessions</h2>
           <ul className="mine__list">
-            {mine.data.map((b) => (
-              <li key={b.id}>
-                <Link to={`/sessions/${b.id}`} className="mine__item">
-                  <StatusChip status={b.status} />
-                  <span className="mine__title">{b.title}</span>
-                  <span className="mine__when">
-                    {b.status === "queued"
-                      ? b.eta_at ? `expected ${fmtIn(b.eta_at)}` : "waiting for a matching GPU"
-                      : b.status === "scheduled"
-                        ? `starts ${fmtWhen(b.start_at)}`
-                        : `until ${fmtTime(b.end_at)}`}
-                    {b.node ? ` on ${b.node.name}` : ""}
-                  </span>
-                </Link>
-              </li>
-            ))}
+            {mine.data.map((b) => {
+              const warn = b.status === "running" && b.idle_release_at;
+              return (
+                <li key={b.id}>
+                  <div className={cx("mine__item", warn && "mine__item--warn")}>
+                    <StatusChip status={b.status} />
+                    <Link to={`/sessions/${b.id}`} className="mine__title">{b.title}</Link>
+                    <span className="mine__when">
+                      {warn
+                        ? b.idle_reason === "no_show" ? `open it before ${fmtTime(b.idle_release_at)}` : `not in use: released at ${fmtTime(b.idle_release_at)}`
+                        : b.status === "queued"
+                          ? b.eta_at ? `expected ${fmtIn(b.eta_at)}` : "waiting for a matching GPU"
+                          : b.status === "scheduled"
+                            ? `starts ${fmtWhen(b.start_at)}`
+                            : `until ${fmtTime(b.end_at)}`}
+                      {!warn && b.node ? ` on ${b.node.name}` : ""}
+                    </span>
+                    {b.status === "running" && b.workload_type === "jupyter" && b.session_url
+                      ? <a className="btn btn--primary btn--small" href={b.session_url} target="_blank" rel="noopener">Open JupyterLab</a>
+                      : <Link className="btn btn--small" to={`/sessions/${b.id}`}>{b.status === "running" ? "Follow" : "Details"}</Link>}
+                  </div>
+                </li>
+              );
+            })}
           </ul>
         </section>
       )}
@@ -132,7 +140,7 @@ export default function Pool() {
       {overview.nodes.length === 0 ? (
         <Empty title="No lab PCs are connected yet.">
           {me.role === "admin" ? (
-            <p>Install the agent on a lab PC to add its GPUs. <Link to="/admin?tab=nodes">Add a lab PC</Link></p>
+            <p>Make a setup link and open it on a PC with a GPU. <Link to="/admin?tab=nodes">Add a lab PC</Link></p>
           ) : (
             <p>When a lab admin connects the lab PCs, their GPUs appear here.</p>
           )}
@@ -147,7 +155,6 @@ export default function Pool() {
           </section>
         ))
       )}
-      <p className="muted small">Select a free GPU to book it on that lab PC. Updated every few seconds.</p>
     </div>
   );
 }

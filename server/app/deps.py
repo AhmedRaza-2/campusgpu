@@ -21,6 +21,7 @@ class Context:
     tunnel: Any = None
     state: dict = field(default_factory=dict)  # small in-memory scratch (e.g. last housekeeping time)
     read_factory: Any = None                   # sessions for read-only work (no write lock)
+    presence: Any = None                       # presence.PresenceTracker (throttles presence writes)
 
     def session(self, readonly: bool = False) -> Session:
         if readonly and self.read_factory is not None:

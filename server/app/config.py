@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import Optional
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -22,6 +23,9 @@ class Settings(BaseSettings):
     # A permanent site on the internet: accounts have passwords, a new account needs the invite key
     # (CGPU_DEV_LOGIN_KEY) once, and there is no "try it as" role picker. Admins come from admin_emails.
     public_site: bool = False
+    # The pretend payment page ("buy credits", no real money). Handy for demos and tests, but on a
+    # real site it would hand out free credits, so it is off on a public site unless set to true.
+    demo_payments: Optional[bool] = None
     invite_key: str = ""  # public site: needed once to create an account (falls back to dev_login_key)
     dev_login: bool = False
     # When set, dev login (the "test sign-in") also needs this key. Always set it when the server is
@@ -65,6 +69,10 @@ class Settings(BaseSettings):
         if self.database_url:
             return self.database_url
         return "sqlite:///" + (self.data_path() / "campusgpu.db").as_posix()
+
+    @property
+    def payments_enabled(self) -> bool:
+        return self.demo_payments if self.demo_payments is not None else not self.public_site
 
     def account_key(self) -> str:
         """The key a new account needs: the invite key on a public site, the test key otherwise."""

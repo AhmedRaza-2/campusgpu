@@ -1,6 +1,5 @@
 from sqlalchemy import select
 
-from app import clock
 from app.models import Event, Gpu, Node
 from tests.helpers import FakeAgent, make_code, tick
 

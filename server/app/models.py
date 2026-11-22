@@ -5,7 +5,7 @@ import secrets
 from datetime import datetime
 from typing import Optional
 
-from sqlalchemy import (JSON, Boolean, Column, Float, ForeignKey, Index, Integer, String,
+from sqlalchemy import (JSON, Boolean, Column, ForeignKey, Index, Integer, String,
                         Table, Text, UniqueConstraint)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -243,6 +243,11 @@ class Booking(Base):
     client_request_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)   # idempotent create
     last_active_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True) # GPU last seen busy
     idle_release_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)  # set once warned
+    # Is the person there? (presence.py) First time they opened the session through the tunnel, the
+    # last time they did something in it (ran a cell, saved, typed), and why idle_release_at is set.
+    opened_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
+    user_active_at: Mapped[Optional[datetime]] = mapped_column(UTCDateTime, nullable=True)
+    idle_reason: Mapped[Optional[str]] = mapped_column(String(10), nullable=True)  # no_show | idle
     # Re-execution of a group part lost to a PC/network failure (parallel.retry_lost_parts).
     # Budget-aware placement: an as-soon-as-possible request only waits for GPUs up to this price
     # (credits per GPU-hour) - what the person could afford when asking. None = any price.

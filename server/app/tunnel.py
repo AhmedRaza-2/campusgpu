@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import html
 import json
 import logging
 import time
@@ -24,10 +25,11 @@ from urllib.parse import urlsplit, urlunsplit
 
 from fastapi import APIRouter, Request, WebSocket, WebSocketDisconnect
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse
 from sqlalchemy import select
 from starlette.responses import Response
 
+from . import presence
 from .models import Booking, Node
 from .security import SESSION_COOKIE, hash_token, read_session_token
 
@@ -196,6 +198,40 @@ ERRORS = {
 }
 
 
+async def _presence(ctx, booking_id: str, action: bool) -> None:
+    """The owner reached their session: they are there (presence.py). Never breaks the request."""
+    try:
+        await run_in_threadpool(presence.record, ctx, booking_id, action)
+    except Exception:  # noqa: BLE001
+        log.exception("presence update failed for %s", booking_id)
+
+
+async def _presence_write(ctx, booking_id: str) -> None:
+    try:
+        await run_in_threadpool(presence.write, ctx, booking_id, True)
+    except Exception:  # noqa: BLE001
+        log.exception("presence update failed for %s", booking_id)
+
+
+def _is_html(headers: list) -> bool:
+    return any(str(k).lower() == "content-type" and "text/html" in str(v).lower() for k, v in headers)
+
+
+def _with_session_bar(content: bytes, booking_id: str) -> bytes:
+    """Add the CampusGPU bar (time left, idle warnings) to JupyterLab's own pages."""
+    tag = f'<script src="/campusgpu-session.js" data-booking="{html.escape(booking_id)}" defer></script>'.encode()
+    head = content.find(b"</head>")
+    if head < 0 or b"campusgpu-session.js" in content:
+        return content
+    return content[:head] + tag + content[head:]
+
+
+@router.get("/campusgpu-session.js")
+def session_bar_script():
+    return PlainTextResponse(SESSION_BAR_JS, media_type="application/javascript",
+                             headers={"Cache-Control": "public, max-age=300"})
+
+
 @router.websocket("/api/agent/tunnel")
 async def agent_tunnel(ws: WebSocket):
     ctx = ws.app.state.ctx
@@ -234,6 +270,7 @@ async def proxy_http(booking_id: str, path: str, request: Request):
     if isinstance(target, str):
         return _page(*ERRORS[target])
     node_id, port = target
+    await _presence(ctx, booking_id, request.method in presence.MUTATING)
     tunnel = ctx.tunnel.get(node_id)
     if tunnel is None:
         return _page(502, "Lab PC not reachable", "The lab PC running this session is not connected right now. Try again in a minute.")
@@ -248,7 +285,11 @@ async def proxy_http(booking_id: str, path: str, request: Request):
         return _page(504, "The session did not answer", "The lab PC took too long to respond.")
     except ConnectionError:
         return _page(502, "Lab PC not reachable", "The connection to the lab PC dropped. Try again in a minute.")
-    response = Response(content=base64.b64decode(res.get("body", "")), status_code=int(res.get("status", 502)))
+    content = base64.b64decode(res.get("body", ""))
+    status = int(res.get("status", 502))
+    if request.method == "GET" and status == 200 and _is_html(res.get("headers", [])):
+        content = _with_session_bar(content, booking_id)
+    response = Response(content=content, status_code=status)
     for k, v in res.get("headers", []):
         lk = k.lower()
         if lk in HOP_BY_HOP or lk == "content-encoding":
@@ -267,6 +308,7 @@ async def proxy_ws(ws: WebSocket, booking_id: str, path: str):
         await ws.close(code=4403)
         return
     node_id, port = target
+    await _presence(ctx, booking_id, False)
     tunnel = ctx.tunnel.get(node_id)
     if tunnel is None:
         await ws.close(code=1013)
@@ -294,6 +336,8 @@ async def proxy_ws(ws: WebSocket, booking_id: str, path: str):
                 data, binary = m["text"].encode("utf-8"), False
             else:
                 data, binary = m.get("bytes") or b"", True
+            if presence.is_user_action_frame(data) and ctx.presence.due(booking_id, True):
+                asyncio.get_running_loop().create_task(_presence_write(ctx, booking_id))
             await tunnel.send({"t": "wsmsg", "id": sid, "bin": binary, "data": base64.b64encode(data).decode()})
 
     async def agent_to_browser():
@@ -322,3 +366,73 @@ async def proxy_ws(ws: WebSocket, booking_id: str, path: str):
             await ws.close()
         except RuntimeError:
             pass
+
+
+# The bar shown at the bottom of a JupyterLab page opened through CampusGPU (time left, idle and
+# no-show warnings, "I'm still here"). Plain JavaScript, no library: it asks the portal API (same
+# site, same sign-in) about the booking every 20 seconds.
+SESSION_BAR_JS = r"""(function () {
+  var me = document.currentScript, id = me && me.getAttribute("data-booking");
+  if (!id || window.__campusgpuBar) return;
+  window.__campusgpuBar = true;
+  var bar = document.createElement("div"), text = document.createElement("span"), act = document.createElement("button");
+  var link = document.createElement("a"), hide = document.createElement("button"), hidden = false, last = null, wasUrgent = false;
+  bar.setAttribute("role", "status");
+  bar.style.cssText = "position:fixed;right:12px;bottom:12px;z-index:2147483647;display:flex;gap:10px;align-items:center;" +
+    "font:13px/1.35 system-ui,-apple-system,'Segoe UI',sans-serif;background:#0f3b34;color:#fff;padding:7px 8px 7px 12px;" +
+    "border-radius:10px;box-shadow:0 4px 16px rgba(0,0,0,.25);max-width:min(560px,calc(100vw - 24px))";
+  act.type = "button";
+  act.style.cssText = "font:inherit;font-weight:600;border:0;border-radius:7px;padding:5px 10px;cursor:pointer;background:#f2a93b;color:#1d1d1b;white-space:nowrap";
+  link.style.cssText = "color:#fff;text-decoration:underline;white-space:nowrap";
+  link.target = "_blank"; link.rel = "noopener"; link.href = "/sessions/" + encodeURIComponent(id);
+  hide.type = "button"; hide.textContent = "×"; hide.title = "Hide"; hide.setAttribute("aria-label", "Hide the CampusGPU bar");
+  hide.style.cssText = "font:18px/1 system-ui;border:0;background:transparent;color:#fff;cursor:pointer;padding:2px 6px";
+  bar.appendChild(text); bar.appendChild(act); bar.appendChild(link); bar.appendChild(hide);
+  hide.onclick = function () { hidden = true; bar.style.display = "none"; };
+  function at(iso) { return new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }); }
+  function left(iso) { return Math.max(0, Math.round((new Date(iso).getTime() - Date.now()) / 60000)); }
+  function dur(m) { return m < 60 ? m + " min" : Math.floor(m / 60) + " h" + (m % 60 ? " " + (m % 60) + " min" : ""); }
+  function render(b) {
+    last = b;
+    var urgent = false;
+    act.style.display = "none"; link.style.display = "";
+    if (b.status !== "running") {
+      text.textContent = "This CampusGPU session has ended. Your files are on CampusGPU as results.";
+      link.textContent = "Open results"; urgent = true;
+    } else if (b.idle_release_at) {
+      text.textContent = "Nothing has happened here for a while. The GPU goes back to the pool at " + at(b.idle_release_at) + ".";
+      act.textContent = "I'm still here"; act.style.display = ""; link.style.display = "none"; urgent = true;
+    } else {
+      var m = left(b.end_at);
+      text.textContent = "CampusGPU: " + dur(m) + " left, until " + at(b.end_at) + "." +
+        (m <= 10 ? " Save your work now: files in this folder become your results." : "");
+      link.textContent = "Add time"; urgent = m <= 10;
+    }
+    bar.style.background = urgent ? "#7a3d00" : "#0f3b34";
+    if (urgent && !wasUrgent) hidden = false;  // a new warning always shows, even after hiding the bar
+    wasUrgent = urgent;
+    bar.style.display = hidden ? "none" : "flex";
+  }
+  act.onclick = function () {
+    act.disabled = true;
+    fetch("/api/bookings/" + encodeURIComponent(id) + "/keepalive", { method: "POST", credentials: "same-origin" })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (b) { if (b) render(b); })
+      .catch(function () {})
+      .then(function () { act.disabled = false; });
+  };
+  function poll() {
+    fetch("/api/bookings/" + encodeURIComponent(id), { credentials: "same-origin" })
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (b) { if (b) render(b); })
+      .catch(function () {});
+  }
+  function start() {
+    document.body.appendChild(bar);
+    poll();
+    setInterval(poll, 20000);
+    setInterval(function () { if (last) render(last); }, 30000);
+  }
+  if (document.body) start(); else document.addEventListener("DOMContentLoaded", start);
+})();
+"""

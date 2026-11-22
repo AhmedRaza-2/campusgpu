@@ -16,7 +16,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import func, select
 
-from . import credits, settings_store
+from . import credits
 from .clock import iso
 from .deps import DB, ActiveUser, AdminUser, CurrentUser
 from .models import CreditRequest, Department, User

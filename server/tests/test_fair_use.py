@@ -4,7 +4,6 @@ import io
 import zipfile
 from datetime import timedelta
 
-import pytest
 from sqlalchemy import create_engine, select
 
 from app import clock, scheduling
@@ -200,12 +199,14 @@ def test_sharing_hours_are_enforced_by_the_scheduler(app, client, ctx):
     assert owner.patch(f"/api/share/nodes/{agent.node_id}", json={"hours": {"start_min": 5, "end_min": 5}}).status_code == 400
 
 
-# ---- 9b: booked but not used -------------------------------------------------------------------
+# ---- 9b: booked but not used (JupyterLab; scripts run unattended and are never idle-stopped) --------
 def real_gpu_job(app, client, ctx, email):
     agent = FakeAgent(client, ctx, f"real-{email[:3]}", gpus=1, gpu_source="nvidia-smi")
     agent.heartbeat()
     u = make_user(app, email)
-    return agent, u, start_job(u, agent, ctx, minutes=120)
+    b = start_job(u, agent, ctx, minutes=120, workload_type="jupyter")
+    u.get(f"/s/{b['id']}/lab")  # the person opens the session (through the tunnel)
+    return agent, u, b
 
 
 def test_idle_session_is_warned_then_released_with_refund(app, client, ctx):

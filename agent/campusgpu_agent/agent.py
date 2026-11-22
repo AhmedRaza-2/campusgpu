@@ -7,7 +7,7 @@ import threading
 
 import psutil
 
-from . import __version__, full_version
+from . import full_version
 from .api import ServerClient, ServerError
 from .config import AgentConfig
 from .gpu import NvidiaSmiProbe, SimulatedProbe, mark_unmanaged

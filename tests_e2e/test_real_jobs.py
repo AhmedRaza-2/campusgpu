@@ -154,3 +154,35 @@ def test_agent_enforces_hard_deadline_without_server(tmp_path, monkeypatch):
     mgr.reconcile([spec])
     wait_for(lambda: not mgr.jobs, 20, desc="job killed at its deadline")
     assert mgr.outbox and mgr.outbox[0]["payload"]["state"] == "finished"   # waiting for the server to come back
+
+
+def test_real_agent_follows_added_time(live):
+    """Add time on the website: the lab PC must not stop the job at the old end time."""
+    from datetime import timedelta
+
+    from app import clock as server_clock
+    from app.models import Booking
+
+    h = live.add_agent("lab-x", 1)
+    u = live.user("extend@uni.edu")
+    sleeper = b"import time\nwhile True:\n    time.sleep(1)\n"
+    b = u.post("/api/bookings", data={"mode": "asap", "gpus": 1, "minutes": 15, "workload_type": "script",
+                                      "command": "python sleep.py"}, files={"bundle": ("sleep.py", sleeper)}).json()
+    wait_for(lambda: u.get(f"/api/bookings/{b['id']}").json()["status"] == "running", 60, desc="running")
+    with live.ctx.session() as db:                       # pretend the booking is almost over
+        row = db.get(Booking, b["id"])
+        row.end_at = row.planned_end_at = server_clock.now() + timedelta(seconds=6)
+        db.commit()
+    seen = u.get(f"/api/bookings/{b['id']}").json()["end_at"]
+    wait_for(lambda: h.agent.jobs.jobs.get(b["id"]) is not None and h.agent.jobs.jobs[b["id"]].end_at is not None
+             and abs((h.agent.jobs.jobs[b["id"]].end_at - server_clock.now()).total_seconds()) < 10, 15,
+             desc="agent learns the short end time")
+    r = u.post(f"/api/bookings/{b['id']}/extend", json={"minutes": 15, "end_at": seen})
+    assert r.status_code == 200, r.text
+    new_end = r.json()["end_at"]
+    wait_for(lambda: (h.agent.jobs.jobs[b["id"]].end_at - server_clock.now()).total_seconds() > 600, 15,
+             desc="agent learns the new end time")
+    time.sleep(6 + 30 + 4)                              # past the old end time and the agent's own grace period
+    after = u.get(f"/api/bookings/{b['id']}").json()
+    assert after["status"] == "running" and after["end_at"] == new_end
+    assert u.post(f"/api/bookings/{b['id']}/release").status_code == 200

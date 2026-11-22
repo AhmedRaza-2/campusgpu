@@ -111,7 +111,7 @@ icacls campusgpu-key.pem /inheritance:r /grant:r "%USERNAME%:R"
 .venv\Scripts\python -m pytest server\tests -q
 .venv\Scripts\python -m pytest tests_e2e -q
 ```
-171 server tests and 14 end-to-end tests with real agents. Run them once on the new laptop the day before so you know it works there.
+192 server tests and 15 end-to-end tests with real agents. Run them once on the new laptop the day before so you know it works there.
 
 ## 10. Day-before checklist
 

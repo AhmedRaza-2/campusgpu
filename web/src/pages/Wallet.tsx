@@ -46,10 +46,7 @@ export function Wallet() {
       <div className="page__head">
         <div>
           <h1 className="page__title">Credits</h1>
-          <p className="page__lead">
-            Bookings are paid with credits: the price of the GPU model per hour, for the time you book. Unused time comes back
-            automatically. Need more? Ask your department's manager below.
-          </p>
+          <p className="page__lead">You pay for GPU time with credits. Unused time comes back by itself. Need more? Ask below.</p>
         </div>
       </div>
       {paid && <Notice kind="success">{credits(Number(paid))} added to your balance.</Notice>}
@@ -66,9 +63,7 @@ export function Wallet() {
               {mine.data && (mine.data.managers.length > 0 ? `, managed by ${mine.data.managers.join(", ")}` : ". No manager yet, so requests go to the admins")}.
             </p>
           )}
-          <p className="small muted">
-            Ways to get credits: welcome credits when you join, credits from your department's manager, and earnings when you share your own GPU.
-          </p>
+          <p className="small muted">You get credits when you join, from your department's manager, and by sharing your own GPU.</p>
         </section>
 
         {mine.data && (
@@ -110,7 +105,7 @@ export function Wallet() {
         </section>
       )}
 
-      <details className="section">
+      {w?.can_buy && <details className="section">
         <summary className="section__title">Buy credits (demo payment)</summary>
         <form className="wallet__topup" onSubmit={start}>
           <div className="presets" role="group" aria-label="Amount">
@@ -128,7 +123,7 @@ export function Wallet() {
           <button className="btn btn--primary" disabled={busy || me.status !== "active"}>{busy ? "Opening checkout" : `Add ${credits(amount)}`}</button>
           <p className="small muted">Payments use a demo gateway. No real money is charged.</p>
         </form>
-      </details>
+      </details>}
 
       <section className="section">
         <h2 className="section__title">History</h2>

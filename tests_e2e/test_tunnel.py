@@ -148,6 +148,8 @@ def test_real_jupyterlab_session_runs_code_through_the_tunnel(live):
     token = session.split("token=", 1)[1]
     page = u.get(session)
     assert page.status_code == 200 and "JupyterLab" in page.text
+    assert 'src="/campusgpu-session.js"' in page.text                 # the CampusGPU bar (time left, warnings)
+    assert u.get(f"/api/bookings/{b['id']}").json()["opened_at"]        # the person showed up: no no-show
     assert u.get(f"/s/{b['id']}/api/status?token={token}").status_code == 200
     kernel = u.post(f"/s/{b['id']}/api/kernels?token={token}", json={"name": "python3"})
     assert kernel.status_code in (200, 201), kernel.text
@@ -168,5 +170,8 @@ def test_real_jupyterlab_session_runs_code_through_the_tunnel(live):
                     return reply["content"]["text"]
 
     assert asyncio.run(run_code()).strip() == "42"
+    from app.models import Booking
+    with live.ctx.session() as db:                                       # running a cell counts as being there
+        assert db.get(Booking, b["id"]).user_active_at is not None
     assert u.post(f"/api/bookings/{b['id']}/release").status_code == 200
     wait_for(lambda: u.get(f"/api/bookings/{b['id']}").json()["status"] == "completed", 60, desc="session ended")

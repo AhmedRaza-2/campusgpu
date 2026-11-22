@@ -7,7 +7,7 @@ from sqlalchemy import select
 
 from . import clock, ledger, settings_store
 from .clock import iso
-from .deps import DB, ActiveUser, CurrentUser
+from .deps import DB, ActiveUser, Ctx, CurrentUser
 from .models import LedgerEntry, PaymentIntent
 from .payments import PROVIDERS
 from .serializers import ledger_dict
@@ -21,12 +21,13 @@ def intent_dict(i: PaymentIntent) -> dict:
 
 
 @router.get("")
-def wallet(user: CurrentUser, db: DB):
+def wallet(user: CurrentUser, db: DB, ctx: Ctx):
     rows = db.scalars(select(LedgerEntry).where(LedgerEntry.user_id == user.id)
                       .order_by(LedgerEntry.id.desc()).limit(100)).all()
     return {"balance": user.balance, "available": ledger.available(db, user), "credit_limit": user.credit_limit,
             "ledger": [ledger_dict(e) for e in rows],
-            "limits": {"min": settings_store.get_int(db, "topup_min"), "max": settings_store.get_int(db, "topup_max")}}
+            "limits": {"min": settings_store.get_int(db, "topup_min"), "max": settings_store.get_int(db, "topup_max")},
+            "can_buy": ctx.settings.payments_enabled}
 
 
 class TopUp(BaseModel):
@@ -34,7 +35,9 @@ class TopUp(BaseModel):
 
 
 @router.post("/topup")
-def topup(body: TopUp, user: ActiveUser, db: DB):
+def topup(body: TopUp, user: ActiveUser, db: DB, ctx: Ctx):
+    if not ctx.settings.payments_enabled:
+        raise HTTPException(403, "Credits cannot be bought here. Ask your department's manager on the Credits page.")
     lo, hi = settings_store.get_int(db, "topup_min"), settings_store.get_int(db, "topup_max")
     if not lo <= body.amount <= hi:
         raise HTTPException(400, f"Amount must be between {lo} and {hi} credits")

@@ -148,7 +148,15 @@ export interface Booking {
   attempt: number;
   retry_of: string | null;
   retried_by: string | null;
-  idle_release_at: string | null;
+  idle_release_at: string | null;      // the GPU goes back to the pool at this time unless...
+  idle_reason: "no_show" | "idle" | null; // ...the session is opened (no_show) or used (idle)
+  opened_at: string | null;            // first time the person opened their JupyterLab
+}
+
+/** "Add time": what can be added after the current end, and the price of each step. */
+export interface ExtendInfo {
+  end_at: string | null;
+  options: { minutes: number; price: number; end_at: string }[];
 }
 
 /** A setup link for adding a GPU computer (admin lab PC or a user's own computer). */
@@ -225,6 +233,7 @@ export interface Quote {
   multiplier_pct?: number;
   rate?: number;
   suggestion?: { start_at: string; node: string };
+  no_show_minutes?: number;           // a notebook nobody opens in this time goes back to the pool
 }
 
 export interface LedgerRow {
@@ -243,6 +252,7 @@ export interface WalletInfo {
   credit_limit: number;
   ledger: LedgerRow[];
   limits: { min: number; max: number };
+  can_buy: boolean;                   // the demo payment page is switched on (never on the public site)
 }
 
 /** "Please give me (or my department) more credits." */

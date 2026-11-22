@@ -12,6 +12,7 @@ from typing import Annotated, Optional
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
+from pydantic import BaseModel
 from sqlalchemy import select
 from starlette.background import BackgroundTask
 
@@ -325,8 +326,33 @@ def keepalive(booking_id: str, user: ActiveUser, db: DB):
         raise HTTPException(403, "Not your booking")
     if b.status != "running":
         raise HTTPException(409, f"The session is {b.status}")
-    b.last_active_at, b.idle_release_at = clock.now(), None
+    now = clock.now()
+    b.last_active_at = b.user_active_at = now
+    if b.idle_reason != "no_show":  # a no-show ends by opening the session, not by this button
+        b.idle_release_at, b.idle_reason = None, None
     return booking_dict(b)
+
+
+class ExtendIn(BaseModel):
+    minutes: int
+    end_at: Optional[str] = None  # the end time the person saw (compare-and-set)
+
+
+@router.get("/{booking_id}/extend")
+def extend_options(booking_id: str, user: CurrentUser, db: DB):
+    """How much time can be added, and what it costs."""
+    b = _get(db, user, booking_id)
+    options = scheduling.extension_options(db, b, clock.now()) if b.user_id == user.id else []
+    return {"end_at": clock.iso(b.end_at), "options": options}
+
+
+@router.post("/{booking_id}/extend")
+def extend(booking_id: str, body: ExtendIn, user: ActiveUser, db: DB):
+    b = _get(db, user, booking_id)
+    if b.user_id != user.id:
+        raise HTTPException(403, "Not your booking")
+    charged = scheduling.extend(db, b, body.minutes, body.end_at, clock.now())
+    return {**booking_dict(b), "charged": charged}
 
 
 def _utf8_prefix(data: bytes) -> bytes:

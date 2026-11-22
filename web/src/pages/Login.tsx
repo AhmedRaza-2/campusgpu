@@ -24,10 +24,10 @@ function ClusterScene({ paused }: { paused: boolean }) {
       <div className="scene__scale">
         <div className="board">
           <div className="board__grid" />
-          {NODES.map((n, i) => (
+          {NODES.map((_, i) => (
             <span key={`t${i}`} className={`trace trace--${i}`} />
           ))}
-          {NODES.map((n, i) => (
+          {NODES.map((_, i) => (
             <span key={`p${i}`} className={`packet packet--${i}`} />
           ))}
           <div className="box box--server" style={{ left: 205, top: 205 }}>

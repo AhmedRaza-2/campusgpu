@@ -10,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import routes_auth, routes_join
-from app.config import Settings, email_matches, rules_allow_all
+from app.config import email_matches, rules_allow_all
 from app.main import create_app
 from app.models import Node
 

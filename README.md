@@ -120,8 +120,8 @@ running jobs and a reservation. Jobs really run (on the CPU), so you see real ou
 ## Tests and measurements
 
 ```powershell
-cd server; python -m pytest -q; cd ..                # 171 tests: scheduler, bookings, money, sign-in, sharing, splits, re-runs, departments, credits
-python -m pytest tests_e2e -q -p no:cacheprovider     # 14 end-to-end tests: real server, agents, jobs, JupyterLab, splits, a crashed PC, continuing from a checkpoint
+cd server; python -m pytest -q; cd ..                # 192 tests: scheduler, bookings, money, sign-in, sharing, splits, re-runs, departments, credits, no-shows, add time
+python -m pytest tests_e2e -q -p no:cacheprovider     # 15 end-to-end tests: real server, agents, jobs, JupyterLab, splits, a crashed PC, continuing from a checkpoint, added time
 python tools/simulate.py --days 14 --load 0.7,1.0,1.2 # scheduling policies compared
 python tools/loadtest.py                              # 50 lab PCs, 25 users against a real server
 ```

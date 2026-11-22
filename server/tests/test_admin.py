@@ -1,6 +1,3 @@
-from sqlalchemy import select
-
-from app.models import Node
 from tests.helpers import FakeAgent, book, make_user, tick
 
 

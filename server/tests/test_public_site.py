@@ -156,3 +156,11 @@ def test_password_sign_in_is_off_on_a_normal_server(client):
     assert client.get("/api/auth/config").json()["password_login"] is False
     assert login(client, "x@uni.edu", "long-password").status_code == 404
     assert ask(client, "x@uni.edu").status_code == 404
+
+
+def test_public_site_has_no_pretend_payments(site):
+    """The demo payment page would hand out free credits on a real site: it is off there."""
+    boss(site)
+    assert site.get("/api/wallet").json()["can_buy"] is False
+    r = site.post("/api/wallet/topup", json={"amount": 100})
+    assert r.status_code == 403 and "manager" in r.json()["detail"]

@@ -4,11 +4,13 @@ Every tick (default 2 s):
   1. failure detection     nodes silent for `offline_after_seconds` become offline
   2. fault handling        after a grace period: fail jobs on dead nodes (refund), move reservations elsewhere
   3. deadlines             stop jobs at their end time; time out jobs that never started or never stopped
-     idle sessions         booked but not using the GPU: warn, then release (refund) so others get it
+     presence              JupyterLab nobody opened (no-show) or nobody uses (idle): warn, then release
+                           with a refund so others get the GPU (presence.py); scripts are never idle-stopped
      lost parts            a part of a parallel job lost with its PC is re-run on another GPU (parallel.py)
   4. queue                start waiting requests that now fit (priority + aging + EASY backfilling)
   5. dispatch              scheduled bookings whose time has come become 'starting' (agents see them as
-                           desired state on their next heartbeat)
+                           desired state on their next heartbeat); a booked GPU that a person at the PC
+                           is using right now is swapped for a free one first
   6. housekeeping          prune old metrics / results
 """
 from __future__ import annotations
@@ -69,34 +71,55 @@ def enforce_deadlines(db: Session, ctx: Context, now: datetime) -> None:
             lifecycle.finish(db, b, now, "failed", "The job disappeared from the lab PC (agent restarted?)")
 
 
-def reclaim_idle(db: Session, ctx: Context, now: datetime) -> None:
-    """Booked but not used: give the GPU back to the pool (with a refund of the unused time).
+def check_presence(db: Session, ctx: Context, now: datetime) -> None:
+    """Is the person who booked a JupyterLab session there? (presence.py has how the server knows.)
 
-    Only on PCs with real GPUs, because only nvidia-smi gives a meaningful utilization. A session
-    whose GPUs stayed below `idle_util_pct` for `idle_warn_minutes` is warned (the user sees the
-    deadline and an "I'm still using it" button); after `idle_release_minutes` it is stopped.
+      no-show  nobody opened the session `no_show_minutes` after it started: the warning shows the
+               deadline from the start; then the GPU goes back to the pool, unused time refunded
+      idle     opened, but for `idle_release_minutes` neither the GPU was busy nor the person did
+               anything: warned after `idle_warn_minutes` (in JupyterLab and on the website, with
+               "I'm still here"), then released with a refund of the unused time
+
+    Scripts are not checked: they run unattended by design and end when done or at their end time.
+    The GPU signal needs real GPUs (nvidia-smi); on simulated ones only the person's actions count.
     """
+    no_show = settings_store.get_int(db, "no_show_minutes")
     release_min = settings_store.get_int(db, "idle_release_minutes")
-    if release_min <= 0:
-        return
     release = timedelta(minutes=release_min)
-    warn = timedelta(minutes=min(settings_store.get_int(db, "idle_warn_minutes"), release_min))
-    for b in db.scalars(select(Booking).where(Booking.status == "running")):
+    warn = timedelta(minutes=min(settings_store.get_int(db, "idle_warn_minutes"), max(release_min, 0)))
+    for b in db.scalars(select(Booking).where(Booking.status == "running", Booking.workload_type == "jupyter")):
         node = b.node
-        if node is None or not node.online or node.gpu_source == "simulated" or b.started_at is None:
+        if node is None or not node.online or b.started_at is None:
             continue
-        since = max(b.last_active_at or b.started_at, b.started_at)
+        if b.opened_at is None:
+            if no_show <= 0:
+                continue
+            deadline = b.started_at + timedelta(minutes=no_show)
+            if now >= deadline:
+                lifecycle.request_stop(db, b, now, f"Nobody opened the session within {no_show} minutes, "
+                                                   "so the GPU went back to the pool")
+            elif b.idle_release_at != deadline:
+                b.idle_release_at, b.idle_reason = deadline, "no_show"
+            continue
+        if release_min <= 0:
+            if b.idle_reason == "idle":
+                b.idle_release_at, b.idle_reason = None, None
+            continue
+        signals = [b.started_at, b.opened_at, b.user_active_at]
+        if node.gpu_source != "simulated":
+            signals.append(b.last_active_at)  # the GPU was busy (process_heartbeat)
+        since = max(t for t in signals if t is not None)
         idle = now - since
         if idle >= release:
-            lifecycle.request_stop(db, b, now, f"Released: the GPU was not used for {release_min} minutes")
+            lifecycle.request_stop(db, b, now, f"Released: the session was not used for {release_min} minutes")
         elif idle >= warn:
-            if b.idle_release_at is None:
-                b.idle_release_at = since + release
-                events.record(db, "job", f"'{b.title}' has not used its GPU for {int(idle.total_seconds() // 60)} min; "
+            if b.idle_release_at is None or b.idle_reason != "idle":
+                b.idle_release_at, b.idle_reason = since + release, "idle"
+                events.record(db, "job", f"'{b.title}' has not been used for {int(idle.total_seconds() // 60)} min; "
                               f"it will be released at {clock.iso(b.idle_release_at)} unless used",
                               level="warn", node_id=b.node_id, booking_id=b.id, user_id=b.user_id)
         elif b.idle_release_at is not None:
-            b.idle_release_at = None  # busy again
+            b.idle_release_at, b.idle_reason = None, None  # in use again
 
 
 def dispatch_starts(db: Session, ctx: Context, now: datetime) -> None:
@@ -114,6 +137,12 @@ def dispatch_starts(db: Session, ctx: Context, now: datetime) -> None:
             continue
         if any(g.id in busy for g in b.gpus):
             continue  # the previous job on these GPUs is still winding down
+        if any(g.unmanaged_busy for g in b.gpus):
+            # Someone sitting at that PC is using the booked GPU right now: take a free one instead.
+            scheduling.move_away_from_walk_in(db, ctx.settings, b, now)
+            node = b.node
+            if any(g.id in busy for g in b.gpus):
+                continue
         b.status, b.starting_since = "starting", now
         busy.update(g.id for g in b.gpus)
         events.record(db, "job", f"Starting '{b.title}' on {node.name}", node_id=node.id, booking_id=b.id,
@@ -144,7 +173,7 @@ def tick(ctx: Context) -> None:
         update_liveness(db, ctx, now)
         handle_unavailable_nodes(db, ctx, now)
         enforce_deadlines(db, ctx, now)
-        reclaim_idle(db, ctx, now)
+        check_presence(db, ctx, now)
         parallel.retry_lost_parts(db, ctx.settings, now)
         scheduling.schedule_queue(db, ctx.settings, now)
         dispatch_starts(db, ctx, now)

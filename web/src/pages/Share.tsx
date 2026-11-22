@@ -14,7 +14,7 @@ const fromHHMM = (s: string) => {
 };
 
 const SHARING: { value: SharedNode["sharing"]; name: string; hint: string }[] = [
-  { value: "on", name: "Shared", hint: "Others can book its GPUs." },
+  { value: "on", name: "Shared", hint: "Others can book its GPUs. When you use the GPU yourself, new sessions take another free GPU if there is one." },
   { value: "paused", name: "Paused", hint: "Running sessions finish, nothing new starts. Use it while you need the PC yourself." },
   { value: "off", name: "Not shared", hint: "Running sessions finish first, then the computer is yours again. Nobody is cut off." },
 ];

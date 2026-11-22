@@ -34,9 +34,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     added = upgrade_schema(engine)
     if added:
         logging.getLogger("campusgpu").info("database upgraded: added %s", ", ".join(added))
+    from .presence import PresenceTracker
     from .tunnel import TunnelHub
     ctx = Context(settings=settings, engine=engine,
                   session_factory=sessionmaker(bind=engine, expire_on_commit=False), tunnel=TunnelHub(),
+                  presence=PresenceTracker(),
                   read_factory=sessionmaker(bind=engine.execution_options(cgpu_readonly=True), expire_on_commit=False))
 
     @asynccontextmanager

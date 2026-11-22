@@ -16,7 +16,7 @@ It is **distributed** (many PCs, one master) and **parallel** (jobs run on many 
 | Agent on each GPU PC | Python (httpx, websockets, psutil), `nvidia-smi` | Reads the GPUs, runs jobs, only connects outwards |
 | Jobs that users run | PyTorch, JupyterLab, Docker (optional) | What students actually use |
 | Hosting | Docker + Caddy (HTTPS) on an Azure VM | A permanent link |
-| Proof | pytest: 171 server tests + 14 end-to-end tests with real agents | Every claim below has a test |
+| Proof | pytest: 192 server tests + 15 end-to-end tests with real agents | Every claim below has a test |
 
 ## PDC concepts: what, example, where, proof
 
@@ -39,6 +39,10 @@ It is **distributed** (many PCs, one master) and **parallel** (jobs run on many 
 | 15 | **Connection draining** | A GPU owner leaving never cuts a running session. It finishes, then the PC is the owner's again. | `routes_share.edit_node` | `test_owner_stopping_sharing_never_cuts_a_running_session` |
 | 16 | **Isolation** | A job sees only its GPUs (`CUDA_VISIBLE_DEVICES`). Agent runs as a non-admin account. Docker limits for outsiders. | `runners.py` | `test_two_gpu_job_sees_both_devices` |
 | 17 | **Scalability, measured** | 50 PCs, 151 GPUs, 25 users booking at once: 0 errors, 0 double bookings. | `tools/loadtest.py` | `docs/results/load_test.md` |
+| 18 | **Lease + presence detection (no-show)** | Booked a notebook but never opened it in 15 min: the GPU goes back, the rest is refunded. The server sees "opened" in its own tunnel. | `presence.py`, `controller.check_presence` | `test_notebook_nobody_opens_goes_back_to_the_pool_with_a_refund` |
+| 19 | **Liveness from traffic** | Running a cell or saving counts as "here"; a forgotten open tab does not. Idle notebooks are warned, then released. Scripts never. | `presence.is_user_action_frame` | `test_person_working_in_the_notebook_keeps_it...` |
+| 20 | **Walk-in contention** | Someone sits at the booked PC and uses the GPU: at start time the booking takes another free GPU. | `scheduling.move_away_from_walk_in` | `test_booking_moves_off_a_gpu_someone_is_using_in_person` |
+| 21 | **Lease renewal with compare-and-set** | "Add time" sends the end time it saw; two tabs clicking together pay once. The agent follows the new end. | `scheduling.extend` | `test_two_tabs_adding_time_at_once_pay_once`, e2e `test_real_agent_follows_added_time` |
 
 ## Architecture: where things live, and who talks to whom
 
@@ -83,13 +87,17 @@ It is **distributed** (many PCs, one master) and **parallel** (jobs run on many 
 - **Bottleneck?** The single SQLite writer. PostgreSQL is the next step.
 - **Distributed or parallel?** Both. Distributed: master and workers over a network. Parallel: many GPUs at once, split jobs.
 - **Real hardware?** One real RTX A1000 laptop. The rest is simulated GPUs plus real agent processes.
+- **Booked but not there?** Notebook not opened in 15 min: released, rest refunded. Opened but nothing happens for 30 min and the GPU idle: warned (inside JupyterLab too), then released. A script runs without you.
+- **Someone sitting at that lab PC?** The agent sees GPU use it did not start; a booking about to start there moves to a free GPU.
+- **How does the server know I am there?** All JupyterLab traffic passes through its tunnel. Running a cell, saving, typing in a terminal: only a person does that.
 
 ## Numbers to remember
 
 - Heartbeat **5 s**, offline after **20 s**, grace **45 s**
 - Mean wait **956 → 123 min** (backfilling vs FIFO, simulated); utilisation **74.7 → 89.1 %**
 - **0** double bookings in ~800 requests, **151** GPUs, **25** users
-- **185** automated tests (171 + 14 end-to-end)
+- **207** automated tests (192 + 15 end-to-end)
+- No-show **15 min**, idle warning **20 min**, idle release **30 min** (admin can change them)
 
 ## 3-minute demo order
 

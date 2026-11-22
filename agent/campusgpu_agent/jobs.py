@@ -10,7 +10,6 @@ Guarantees
 """
 from __future__ import annotations
 
-import base64
 import json
 import logging
 import os
@@ -492,6 +491,8 @@ class JobManager:
                         self._save_state()
                     continue
                 if job is not None:
+                    if spec.get("end_at"):
+                        job.end_at = parse_iso(spec["end_at"])  # the session got more time on the website
                     continue
                 if bid in self.seen:
                     if not any(o["bid"] == bid for o in self.outbox):

@@ -337,7 +337,7 @@ def test_department_only_pc_serves_only_that_department(app, client, ctx):
     assert nodes[0]["usable"] is False and nodes[0]["department"]["code"] == "EE"
     assert ee_user.get("/api/cluster/overview").json()["nodes"][0]["usable"] is True
     refused = book(cs_user, minutes=30)
-    assert refused.status_code == 409 and "No node can serve" in refused.json()["detail"]
+    assert refused.status_code == 409 and "No lab PC can take this booking" in refused.json()["detail"]
     assert cs_user.post("/api/quote", json={"mode": "asap", "gpus": 1, "minutes": 30}).json()["ok"] is False
     assert book(ee_user, minutes=30).status_code == 200                      # a member
     assert book(a, minutes=30).status_code == 200                            # admins can always use it

@@ -82,9 +82,9 @@ function PendingRequest({ r, onDone, budget }: { r: CreditRequest; onDone: () =>
 }
 
 /** Requests this person may decide: managers see their department's, admins see all. */
-export function RequestReview({ budget, onChange }: { budget?: number; onChange?: () => void }) {
+export function RequestReview({ budget, onChange, compact = false }: { budget?: number; onChange?: () => void; compact?: boolean }) {
   const pending = usePoll(() => api.get<CreditRequest[]>("/api/credits/review?status=pending"), 15000);
-  const recent = usePoll(() => api.get<CreditRequest[]>("/api/credits/review?status=done"), 0);
+  const recent = usePoll(() => (compact ? Promise.resolve([] as CreditRequest[]) : api.get<CreditRequest[]>("/api/credits/review?status=done")), 0);
   const reload = () => {
     pending.reload();
     recent.reload();
@@ -93,7 +93,7 @@ export function RequestReview({ budget, onChange }: { budget?: number; onChange?
   return (
     <>
       {pending.error && <Notice kind="error">{pending.error}</Notice>}
-      {pending.data && pending.data.length === 0 && <Empty title="No requests are waiting." />}
+      {pending.data && pending.data.length === 0 && !compact && <Empty title="No requests are waiting." />}
       {pending.data && pending.data.length > 0 && (
         <ul className="requests">{pending.data.map((r) => <PendingRequest key={r.id} r={r} onDone={reload} budget={budget} />)}</ul>
       )}

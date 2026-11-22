@@ -24,7 +24,7 @@ Useful for the report and the viva.
 | 15 | Performance: speed-up, efficiency, load imbalance | "1.4x faster than one GPU, 70 % efficiency" | `parallel.group_stats`; `web/src/pages/Sessions.tsx`: `ParallelStats` | `test_part_lost_with_its_pc_is_rerun_elsewhere_on_the_same_slice` |
 | 16 | Multiplexed reverse tunnel | JupyterLab in the browser from a PC behind NAT | `server/app/tunnel.py`; `agent/campusgpu_agent/tunnel.py` | e2e `test_real_jupyterlab_session_runs_code_through_the_tunnel` |
 | 17 | Isolation, resource partitioning | A job sees only its own GPUs | `runners.py` (`CUDA_VISIBLE_DEVICES`, `docker --gpus`); `winjob.py` | e2e `test_two_gpu_job_sees_both_devices` |
-| 18 | Fairness, admission control, reclaiming idle resources | Open-booking limit; unused sessions are released | `scheduling.validate`; `controller.reclaim_idle` | `test_idle_session_is_warned_then_released_with_refund` |
+| 18 | Fairness, admission control, reclaiming idle resources | Open-booking limit; notebooks nobody uses are released | `scheduling.validate`; `controller.check_presence` | `test_idle_session_is_warned_then_released_with_refund` |
 | 19 | Atomic transactions on shared money | Credits never spent twice; owner paid exactly once | `ledger.post`; `lifecycle.pay_owner` | `test_owner_earns_a_share_of_what_was_really_paid` |
 | 28 | Connection draining (graceful decommission) | An owner who stops sharing never cuts a running session: it finishes, then the PC is the owner's | `routes_share.edit_node`; `serializers.node_dict` (`draining`) | `test_owner_stopping_sharing_never_cuts_a_running_session`, `test_reservations_move_when_the_owner_takes_the_pc_back_or_are_cancelled_with_a_refund` |
 | 29 | Checkpoint and restart | A job that saves its progress continues where the lost GPU stopped | `jobs.Job.save_checkpoint`, `routes_agent.put_checkpoint` / `get_checkpoint`, `parallel.resume_source` | e2e `test_job_continues_on_the_other_computer_from_its_checkpoint`, `test_a_third_attempt_restores_the_last_checkpoint_that_exists` |
@@ -36,6 +36,10 @@ Useful for the report and the viva.
 | 25 | Heterogeneous resources: price by GPU model, cheapest fit | A small job gets the RTX 3060, the 4090 stays free for big ones | `prices.py`; `scheduler_core.find_placement` (rate in the sort key) | `test_cheapest_gpu_that_fits_is_used_first`, `test_pc_price_follows_its_gpu_model` |
 | 26 | Budget-aware placement | You wait for a GPU you can afford, not one you cannot | `scheduler_core.affordable_rate`, `Request.max_rate`; `scheduling.budget_cap` | `test_people_wait_for_a_gpu_they_can_afford` |
 | 27 | Resource partitioning by organisation | A lab PC or laptop only for one department | `scheduler_core.allowed`; `Node.department_id` | `test_department_only_pc_serves_only_that_department` |
+| 30 | Lease with presence detection (no-show) | A notebook nobody opens within 15 min goes back to the pool, unused time refunded | `presence.py`; `tunnel.proxy_http` / `proxy_ws`; `controller.check_presence` | `test_notebook_nobody_opens_goes_back_to_the_pool_with_a_refund`; e2e `test_real_jupyterlab_session_runs_code_through_the_tunnel` |
+| 31 | Liveness from application traffic (not only heartbeats) | Writing code with the GPU idle keeps the session; a tab left open does not | `presence.is_user_action_frame`; `controller.check_presence` | `test_person_working_in_the_notebook_keeps_it_even_with_the_gpu_idle`, `test_notebook_left_open_and_unused_is_warned_then_released` |
+| 32 | Contention with local users (walk-in), re-placement at start | Someone sitting at the booked PC: the booking takes another free GPU | `scheduling.move_away_from_walk_in`; `controller.dispatch_starts`; agent `gpu.mark_unmanaged` | `test_booking_moves_off_a_gpu_someone_is_using_in_person` |
+| 33 | Lease renewal with compare-and-set | "Add time" charged once, even from two tabs; the agent follows the new end | `scheduling.extend`, `scheduling.extension_options`; agent `jobs.JobManager.reconcile` | `test_two_tabs_adding_time_at_once_pay_once`; e2e `test_real_agent_follows_added_time` |
 
 ## 1. Architecture: master and workers
 
@@ -214,7 +218,7 @@ Three ways a user gets parallelism without writing any cluster code:
 | Two people book the same GPU at the same moment | Placement runs in one serialised transaction that re-reads the state | `scheduling.create_booking`; `test_concurrent_requests_never_double_book` |
 | Double click or retried request | Each request carries an id; under the write lock the second copy finds the first booking (idempotency) | `scheduling.find_by_request_id`; `test_same_request_id_books_only_once` |
 | Credits spent twice | Balance changes are single atomic `UPDATE ... WHERE balance >= x` statements | `ledger.post` |
-| **Booked but not used** | The agent reports GPU utilization every 5 s. Below 5 % for 20 min the user is warned (deadline shown, "I'm still using it" resets it). After 30 min the session is released and the unused time refunded, so the GPU goes to the queue | `controller.reclaim_idle`; `test_idle_session_is_warned_then_released_with_refund` |
+| **Booked but not used** | A notebook nobody opens within 15 min is released (no-show). An opened one whose GPU stays below 5 % while its person does nothing for 20 min is warned (in JupyterLab too, "I'm still here" resets it); after 30 min it is released and the unused time refunded, so the GPU goes to the queue. Scripts are never idle-stopped (section 15) | `controller.check_presence`; `test_idle_session_is_warned_then_released_with_refund`, `test_presence.py` |
 | Owner wants the PC back at certain hours | Unshared hours are injected into the scheduler as **busy intervals**, so the same overlap check that prevents double booking also enforces them | `scheduling.off_hours`; `test_sharing_hours_are_enforced_by_the_scheduler` |
 | Owner pauses or removes a PC mid-session | Both **drain**: the running session always finishes, nothing new starts, reservations move to other PCs (or are cancelled with a full refund when none is free) | `routes_share.edit_node`; `test_pause_*`, `test_owner_stopping_sharing_never_cuts_a_running_session` |
 | Paying the owner exactly once | The owner's share is posted in the same transaction that settles the user's refund, on the amount really paid; nothing when the PC dropped out | `lifecycle.pay_owner`; `test_owner_earns_*` |
@@ -368,7 +372,58 @@ the list automatically (`prices.refresh_node` on every heartbeat and on every pr
 eligible for other people's requests (`scheduler_core.allowed`), so the same placement, queue and
 failover code respects it everywhere: owners and admins can always use it.
 
-## 15. Viva demo in five minutes
+## 15. Is the person who booked actually there?
+
+A booking is a **lease** on a GPU. Leases in distributed systems expire unless the holder shows
+it is alive; here the holder is a person, and the server has to tell whether they came at all,
+and whether they are still there.
+
+**How the server knows, without anything on the student's laptop.** Every byte between the browser
+and JupyterLab goes through the server's tunnel, so the tunnel is the sensor (`presence.py`):
+
+- *Opened*: the first request for `/s/<booking>/...` from the booking's owner (a stranger's
+  visit does not count).
+- *A person acting*: things only a person does. Saving a file (PUT/POST/PATCH/DELETE), running a
+  cell or asking for completions (`execute_request`, `complete_request`, `inspect_request`,
+  `input_reply` on the kernel WebSocket), typing in a terminal (`["stdin", ...]`), clicking a widget
+  (`comm_msg`). JupyterLab's own background polling and kernel heartbeats are GETs or status
+  messages, so a forgotten tab does **not** look like a person.
+- Writes are throttled (one per booking per 30 s) and run in a worker thread, so a busy notebook
+  does not become a stream of database writes.
+
+**The rules** (`controller.check_presence`, every 2 s):
+
+| Situation | Signal | What happens |
+|---|---|---|
+| Booked, never came (no-show) | not opened within `no_show_minutes` (15) of the start | released; the person pays the first block only, the rest is refunded |
+| Came, then walked away | GPU below `idle_util_pct` **and** no person action for `idle_release_minutes` (30) | warned at 20 min (on the website and inside JupyterLab, with "I'm still here"), released at 30 |
+| Working without the GPU (writing code) | person actions keep coming | never released |
+| Training running, nobody watching | GPU busy | never released |
+| A script | not checked | scripts are unattended by design: they end when done or at their end time |
+
+**Someone at the PC in person (walk-in).** The agent marks a GPU *busy by a local user* when
+something it did not start uses it (`gpu.mark_unmanaged`). New queue placements already avoid
+such GPUs. When a reservation is about to start on one (`controller.dispatch_starts`), the
+server re-places it on a free GPU of the same kind for the same slot
+(`scheduling.move_away_from_walk_in`); the price stays what was paid. If the person pinned the
+PC, or nothing else is free, it starts where it was.
+
+**Add time = lease renewal with compare-and-set.** `scheduling.extend` checks that the same GPUs
+are free after the current end (other bookings and the owner's own hours are the same busy
+intervals the scheduler uses everywhere), charges, and moves the end. The request carries the end
+time the person saw; if it changed in between (a double click, two tabs), the second request is
+refused, so the extension is paid exactly once. Four tabs clicking at once give one 200 and
+three 409s (`test_two_tabs_adding_time_at_once_pay_once`). The agent reads the end time from the
+desired state on every heartbeat, so it does not stop the job at the old time
+(e2e `test_real_agent_follows_added_time`). A PC still on old agent code cannot extend running
+sessions, because it would stop them at the old time.
+
+**A clock inside JupyterLab.** The tunnel adds one small script to JupyterLab's own HTML pages
+(`tunnel._with_session_bar`). It shows the time left, turns amber 10 minutes before the end or
+when a release is coming, and has "I'm still here" and "Add time". It reads the same portal API as
+the website, with the same sign-in.
+
+## 16. Viva demo in five minutes
 
 1. `python scripts/demo.py --fresh --seed`, then open http://localhost:8000 as `admin@uni.edu`. The
    GPU pool shows three lab PCs with live load, and the LED strip in the header shows every GPU.

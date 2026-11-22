@@ -316,6 +316,29 @@ the hosted site runs the new version.
 - Found by the real-agent test and fixed: the checkpoint copy could make a script's own
   `os.replace` fail on Windows (files are now read without blocking the writer).
 
+### Phase 15 - Ready for real users: is the person actually there?  `[x]`
+
+- **15a. No-show** `[x]`: a JupyterLab session nobody opens within `no_show_minutes` (15) goes back
+  to the pool; the unused 15-minute blocks are refunded. The session page and the pool say so.
+- **15b. Present or gone** `[x]`: a session counts as used while its GPU is busy *or* its person
+  acts in JupyterLab (runs a cell, saves, types in a terminal), seen by the server as the traffic
+  passes through the tunnel. Idle notebooks are warned, then released. Scripts are never stopped
+  for being idle: they run unattended by design.
+- **15c. Someone at the PC in person** `[x]`: when a booking starts and a person sitting at that PC
+  is using the booked GPU, the booking moves to a free GPU of the same kind if there is one.
+- **15d. Add time** `[x]`: extend a session or reservation when the GPU is free afterwards,
+  charged once (compare-and-set on the end time, so a double click cannot pay twice); the agent
+  follows the new end time.
+- **15e. A clock inside JupyterLab** `[x]`: the tunnel adds a small CampusGPU bar to the notebook
+  page: time left, idle and no-show warnings, "I'm still here", end-of-session reminder.
+- **15f. Simpler screens** `[x]`: booking in three plain steps, a session page built around
+  "Open JupyterLab / time left / add time / stop", the admin panel opens on a to-do list (people
+  to approve, credit requests, PCs offline or out of date), fewer tabs, grouped settings, and the
+  explanation text meant for us (not for students) removed.
+- **15g. Found while checking for going live** `[x]`: the demo payment page ("buy credits", no real
+  money) was open on the public site, so anyone could give themselves credits. It is now off on a
+  public site unless `CGPU_DEMO_PAYMENTS=true`, and the website hides it.
+
 ## 6. Risks & how we handle them
 
 | Risk | Handling |
@@ -336,6 +359,12 @@ the hosted site runs the new version.
 ## 8. Outcome (built and tested)
 
 All phases are built. Evidence:
+
+- Phase 15 (2026-11-22): 192 server tests (21 new: `test_presence.py` and the public-site payment
+  check) and 15 end-to-end tests pass. A real JupyterLab through the real tunnel gets the CampusGPU
+  bar, opening it ends the no-show warning, and running a cell counts as being there. A real agent
+  keeps a job running past its old end time after time was added. Four tabs adding time at once
+  pay once. Every changed screen was checked in a browser against the local demo.
 
 - Phase 14 (2026-11-18): the real-agent test stops a computer in the middle of a job; the job
   finishes on the other computer from its checkpoint (resumed from a step above 0), the lost attempt

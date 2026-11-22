@@ -40,7 +40,7 @@ export default function Book() {
   const navigate = useNavigate();
   const [params] = useSearchParams();
 
-  const [kind, setKind] = useState<"script" | "jupyter">("script");
+  const [kind, setKind] = useState<"script" | "jupyter">(params.get("kind") === "script" ? "script" : "jupyter");
   const [title, setTitle] = useState("");
   const [file, setFile] = useState<File | null>(null);
   const [command, setCommand] = useState("");
@@ -202,101 +202,62 @@ export default function Book() {
     : runs > 1 ? `Start ${runs} ${splitParts ? "parts" : "runs"} for ${credits(total)}`
     : when === "reserve" ? `Reserve for ${credits(quote.price)}` : quote.queued ? "Join the queue" : `Start now for ${credits(quote.price)}`;
 
+  const dockerPcs = overview?.nodes.some((n) => n.runner === "docker") ?? false;
+
   return (
     <div className="page">
       <div className="page__head">
         <div>
           <h1 className="page__title">Book a GPU</h1>
-          <p className="page__lead">Pick what to run, how many GPUs and for how long. The price updates as you go.</p>
+          <p className="page__lead">Three choices, then book. You use the GPU from your browser, wherever you are.</p>
         </div>
       </div>
 
       <form className="book" onSubmit={submit}>
         <div className="book__form">
           <fieldset className="group">
-            <legend className="group__title">What do you want to run?</legend>
+            <legend className="group__title"><span className="step__num" aria-hidden="true">1</span>What do you want to do?</legend>
             <div className="choice">
-              <label className={cx("choice__opt", kind === "script" && "choice__opt--on")}>
-                <input type="radio" name="kind" checked={kind === "script"} onChange={() => setKind("script")} />
-                <span className="choice__name">A Python script</span>
-                <span className="choice__hint">Upload a .py file, a notebook or a .zip of your project. It runs unattended and you download the results.</span>
-              </label>
               <label className={cx("choice__opt", kind === "jupyter" && "choice__opt--on")}>
                 <input type="radio" name="kind" checked={kind === "jupyter"} onChange={() => setKind("jupyter")} />
-                <span className="choice__name">JupyterLab</span>
-                <span className="choice__hint">A notebook in your browser, running on the lab PC. Your files are saved as results when the session ends.</span>
+                <span className="choice__name">Work in a notebook (JupyterLab)</span>
+                <span className="choice__hint">Write and run code in your browser on the lab PC's GPU. Your files are saved when the session ends.</span>
+              </label>
+              <label className={cx("choice__opt", kind === "script" && "choice__opt--on")}>
+                <input type="radio" name="kind" checked={kind === "script"} onChange={() => setKind("script")} />
+                <span className="choice__name">Run a script and get the results</span>
+                <span className="choice__hint">Upload a .py file, a notebook or a .zip. It runs by itself; you do not need to stay online.</span>
               </label>
             </div>
-
-            <label className="field">
-              <span className="field__label">Name</span>
-              <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder={kind === "jupyter" ? "JupyterLab" : "For example: ResNet fine-tuning"} maxLength={200} />
-            </label>
 
             {kind === "script" && (
               <>
                 <label className="field">
                   <span className="field__label">Your code</span>
                   <input type="file" accept=".py,.zip,.ipynb" onChange={(e) => onFile(e.target.files?.[0] ?? null)} />
-                  <span className="field__hint">Write results to the <code>output</code> folder (its path is in <code>CAMPUSGPU_OUTPUT</code>). Up to 100 MB.</span>
+                  <span className="field__hint">Save results in the <code>output</code> folder; they come back as a download. Up to 100 MB.</span>
                 </label>
                 <label className="field">
                   <span className="field__label">Command</span>
                   <input className="input--code" value={command} onChange={(e) => { setCommand(e.target.value); setCommandEdited(true); }} placeholder="python train.py --epochs 10" spellCheck={false} />
                   <span className={cx("field__hint", tried && needCommand && "field__hint--warn")}>
-                    {needCommand ? "Upload your code or type the command to run." : "Runs in the folder with your files. A leading python uses the lab PC's Python."}
+                    {needCommand ? "Upload your code or type the command to run." : "Filled in from your file. Change it if your script needs arguments."}
                   </span>
                 </label>
-                <div className="field" role="radiogroup" aria-labelledby="spread-label">
-                  <span className="field__label" id="spread-label">Use several GPUs at the same time?</span>
-                  <label className="check">
-                    <input type="radio" name="spread" checked={spread === "one"} onChange={() => setSpread("one")} />
-                    <span>No, run it once</span>
-                  </label>
-                  <label className="check">
-                    <input type="radio" name="spread" checked={spread === "sweep"} onChange={() => setSpread("sweep")} />
-                    <span>Try several settings at once (one GPU per setting)</span>
-                  </label>
-                  <label className="check">
-                    <input type="radio" name="spread" checked={spread === "split"} onChange={() => setSpread("split")} />
-                    <span>Split the work across several GPUs (each GPU does a part of the data)</span>
-                  </label>
-                </div>
-                {spread === "sweep" && (
-                  <label className="field">
-                    <span className="field__label">One line per run</span>
-                    <textarea className="input--code" rows={4} value={variants} onChange={(e) => setVariants(e.target.value)} spellCheck={false} />
-                    <span className="field__hint">
-                      Each line is added to the command and runs as its own job on its own GPU, on whichever computers are free, all at the same time.
-                      {runLines.length > 0 && ` ${runLines.length} run${runLines.length === 1 ? "" : "s"}.`}
-                    </span>
-                  </label>
-                )}
-                {spread === "split" && (
-                  <label className="field">
-                    <span className="field__label">Number of parts</span>
-                    <input className="input--small" type="number" min={2} max={8} value={parts}
-                      onChange={(e) => setParts(Math.max(2, Math.min(8, Number(e.target.value) || 2)))} />
-                    <span className="field__hint">
-                      The same script runs {parts} times at once, each on its own GPU, often on different computers. Add these
-                      lines so each part only works on its own slice of your data. Write your table to <code>output/results.csv</code>:
-                      the download merges every part into one file. If a computer goes offline, its part re-runs on another GPU.
-                    </span>
-                  </label>
-                )}
-                {spread === "split" && (
-                  <div className="snippet">
-                    <pre className="input--code">{SHARD_SNIPPET}</pre>
-                    <CopyButton text={SHARD_SNIPPET} label="Copy code" />
-                  </div>
-                )}
               </>
             )}
           </fieldset>
 
           <fieldset className="group">
-            <legend className="group__title">How much and how long</legend>
+            <legend className="group__title"><span className="step__num" aria-hidden="true">2</span>How long?</legend>
             <div className="row">
+              <label className="field">
+                <span className="field__label">Time</span>
+                <select value={minutes} onChange={(e) => setMinutes(Number(e.target.value))}>
+                  {DURATIONS.map((m) => <option key={m} value={m}>{fmtDuration(m)}</option>)}
+                </select>
+                <span className="field__hint">Finish early and the unused time comes back. You can add time later if the GPU is free.</span>
+              </label>
               <div className="field">
                 <span className="field__label" id="gpus-label">GPUs</span>
                 <div className="stepper" role="group" aria-labelledby="gpus-label">
@@ -304,36 +265,29 @@ export default function Book() {
                   <output aria-live="polite">{gpus}</output>
                   <button type="button" onClick={() => setGpus(Math.min(4, gpus + 1))} aria-label="One GPU more" disabled={gpus >= 4}>+</button>
                 </div>
-                <span className="field__hint">{runs > 1 ? "For each run." : "All on the same lab PC."}</span>
+                <span className="field__hint">{gpus > 1 ? "All on the same lab PC." : "One is enough for most work."}</span>
               </div>
-              <label className="field">
-                <span className="field__label">Duration</span>
-                <select value={minutes} onChange={(e) => setMinutes(Number(e.target.value))}>
-                  {DURATIONS.map((m) => <option key={m} value={m}>{fmtDuration(m)}</option>)}
-                </select>
-                <span className="field__hint">The job is stopped when the time is up.</span>
-              </label>
             </div>
             {kind === "script" && gpus > 1 && (
               <label className="check">
                 <input type="checkbox" checked={perGpu} onChange={(e) => setPerGpu(e.target.checked)} />
-                <span>Use all {gpus} GPUs together: start one process per GPU with torchrun (PyTorch DistributedDataParallel)</span>
+                <span>Train on all {gpus} GPUs together (PyTorch DistributedDataParallel, started with torchrun)</span>
               </label>
             )}
           </fieldset>
 
           <fieldset className="group">
-            <legend className="group__title">When</legend>
+            <legend className="group__title"><span className="step__num" aria-hidden="true">3</span>When?</legend>
             <div className="choice choice--inline">
               <label className={cx("choice__opt", when === "asap" && "choice__opt--on")}>
                 <input type="radio" name="when" checked={when === "asap"} onChange={() => setWhen("asap")} />
-                <span className="choice__name">As soon as possible</span>
-                <span className="choice__hint">Starts now if a GPU is free, otherwise waits in the queue.</span>
+                <span className="choice__name">Now</span>
+                <span className="choice__hint">Starts at once if a GPU is free, otherwise you wait in line.</span>
               </label>
               <label className={cx("choice__opt", when === "reserve" && "choice__opt--on")}>
                 <input type="radio" name="when" checked={when === "reserve"} onChange={() => setWhen("reserve")} />
-                <span className="choice__name">At a set time</span>
-                <span className="choice__hint">Reserve a slot up to a week ahead.</span>
+                <span className="choice__name">Later</span>
+                <span className="choice__hint">Reserve a time, up to a week ahead.</span>
               </label>
             </div>
             {when === "reserve" && (
@@ -356,6 +310,10 @@ export default function Book() {
 
           <details className="group group--more">
             <summary className="group__title">More options</summary>
+            <label className="field">
+              <span className="field__label">Name</span>
+              <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder={kind === "jupyter" ? "JupyterLab" : "For example: ResNet fine-tuning"} maxLength={200} />
+            </label>
             <div className="row">
               <label className="field">
                 <span className="field__label">GPU memory, at least</span>
@@ -380,10 +338,50 @@ export default function Book() {
                 </select>
               </label>
             </div>
-            <label className="field">
-              <span className="field__label">Docker image</span>
-              <input className="input--code" value={image} onChange={(e) => setImage(e.target.value)} placeholder="Only for lab PCs that run jobs in Docker, e.g. pytorch/pytorch:latest" spellCheck={false} />
-            </label>
+            {kind === "script" && (
+              <div className="field" role="radiogroup" aria-labelledby="spread-label">
+                <span className="field__label" id="spread-label">Run on several GPUs at the same time?</span>
+                <label className="check">
+                  <input type="radio" name="spread" checked={spread === "one"} onChange={() => setSpread("one")} />
+                  <span>No, run it once</span>
+                </label>
+                <label className="check">
+                  <input type="radio" name="spread" checked={spread === "sweep"} onChange={() => setSpread("sweep")} />
+                  <span>Try several settings at once, one GPU each</span>
+                </label>
+                <label className="check">
+                  <input type="radio" name="spread" checked={spread === "split"} onChange={() => setSpread("split")} />
+                  <span>Split the data, each GPU does one part</span>
+                </label>
+              </div>
+            )}
+            {kind === "script" && spread === "sweep" && (
+              <label className="field">
+                <span className="field__label">One line per run</span>
+                <textarea className="input--code" rows={4} value={variants} onChange={(e) => setVariants(e.target.value)} spellCheck={false} />
+                <span className="field__hint">Each line is added to the command and runs on its own GPU.{runLines.length > 0 && ` ${runLines.length} run${runLines.length === 1 ? "" : "s"}.`}</span>
+              </label>
+            )}
+            {kind === "script" && spread === "split" && (
+              <>
+                <label className="field">
+                  <span className="field__label">Number of parts</span>
+                  <input className="input--small" type="number" min={2} max={8} value={parts}
+                    onChange={(e) => setParts(Math.max(2, Math.min(8, Number(e.target.value) || 2)))} />
+                  <span className="field__hint">Add these lines so each part works on its own slice, and write your table to <code>output/results.csv</code>: the download merges all parts.</span>
+                </label>
+                <div className="snippet">
+                  <pre className="input--code">{SHARD_SNIPPET}</pre>
+                  <CopyButton text={SHARD_SNIPPET} label="Copy code" />
+                </div>
+              </>
+            )}
+            {dockerPcs && (
+              <label className="field">
+                <span className="field__label">Docker image</span>
+                <input className="input--code" value={image} onChange={(e) => setImage(e.target.value)} placeholder="For lab PCs that run jobs in Docker, e.g. pytorch/pytorch:latest" spellCheck={false} />
+              </label>
+            )}
           </details>
         </div>
 
@@ -407,19 +405,19 @@ export default function Book() {
               <dt>{quote.queued ? "Expected start" : "Starts"}</dt>
               <dd>
                 {quote.queued
-                  ? quote.start_at ? `${fmtWhen(quote.start_at)} (${fmtIn(quote.start_at)}), when a GPU frees up` : "When a matching GPU frees up"
+                  ? quote.start_at ? `${fmtWhen(quote.start_at)} (${fmtIn(quote.start_at)})` : "When a matching GPU frees up"
                   : when === "asap" ? "Right away" : fmtWhen(quote.start_at)}
               </dd>
-              <dt>Runs on</dt>
-              <dd>{quote.node ?? "The first lab PC that fits"}</dd>
               <dt>Ends</dt>
-              <dd>{quote.end_at ? `${fmtWhen(quote.end_at)}, after ${fmtDuration(minutes)}` : `After ${fmtDuration(minutes)}`}</dd>
+              <dd>{quote.end_at ? `${fmtWhen(quote.end_at)}` : `After ${fmtDuration(minutes)}`}</dd>
+              <dt>Lab PC</dt>
+              <dd>{quote.node ?? "The first one that fits"}</dd>
               <dt>Balance after</dt>
               <dd className={cx(after < 0 && "facts__neg")}>{credits(after)}</dd>
             </dl>
           )}
-          {quote?.ok && quote.queued && <p className="small muted">Nothing is charged while you wait. The credits are held and you can leave the queue at any time.</p>}
-          {quote?.ok && after < 0 && <p className="small">Not enough credits. <Link to="/credits">Add credits</Link></p>}
+          {quote?.ok && quote.queued && <p className="small muted">Nothing is charged while you wait, and you can leave the line at any time.</p>}
+          {quote?.ok && after < 0 && <p className="small">Not enough credits. <Link to="/credits">Ask for credits</Link></p>}
           {submitError && (
             <Notice kind="error">
               {submitError}
@@ -430,16 +428,20 @@ export default function Book() {
               )}
             </Notice>
           )}
-          {needCommand && <p className="small muted">Add your code above to book.</p>}
+          {needCommand && <p className="small muted">Add your code in step 1 to book.</p>}
           <button className="btn btn--primary btn--block" disabled={busy || me.status !== "active" || !quote?.ok || after < 0}>{busy ? "Booking" : action}</button>
-          <p className="small muted">Finish early and the unused 15-minute blocks come back to you.</p>
+          <p className="small muted book__note">
+            {kind === "jupyter"
+              ? `When it starts, open JupyterLab from My sessions.${quote?.no_show_minutes ? ` Not opened within ${quote.no_show_minutes} minutes? The GPU goes back to the pool and the rest is refunded.` : ""}`
+              : "You can close the page after booking. The output and results wait for you in My sessions."}
+          </p>
         </aside>
       </form>
 
-      <section className="section">
-        <h2 className="section__title">Next 24 hours</h2>
+      <details className="timeline-toggle">
+        <summary>When are the GPUs busy? (next 24 hours)</summary>
         {timeline.data ? <Timeline data={timeline.data} ghost={ghost} /> : <p className="muted">Loading bookings</p>}
-      </section>
+      </details>
     </div>
   );
 }

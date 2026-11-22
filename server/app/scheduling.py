@@ -223,10 +223,11 @@ def quote(db: Session, settings: Settings, user: User, p: BookingParams, now: Op
     strategy = settings_store.get(db, "scheduler_strategy")
     pct = pricing.multiplier_pct(db, user.role)
     out: dict = {"ok": False, "price": 0, "message": "", "start_at": None, "end_at": None, "node": None,
-                 "starts_now": False, "queued": False, "multiplier_pct": pct}
+                 "starts_now": False, "queued": False, "multiplier_pct": pct,
+                 "no_show_minutes": settings_store.get_int(db, "no_show_minutes")}
     probe = _request(p, user.role, settings, now, now, user=user)
     if not eligible_nodes(nodes, probe):
-        out["message"] = "No node can serve this request (too many GPUs, memory, or an unavailable model/node)"
+        out["message"] = "No lab PC can take this booking: too many GPUs or too much memory, or that model or PC is not available to you"
         return out
     cap = budget_cap(db, user, p, pct)
     capped = replace(probe, max_rate=cap)
@@ -306,7 +307,7 @@ def create_booking(db: Session, settings: Settings, user: User, p: BookingParams
     pct = pricing.multiplier_pct(db, user.role)
     probe = _request(p, user.role, settings, now, now, user=user)
     if not eligible_nodes(nodes, probe):
-        raise BookingError(409, "No node can serve this request (too many GPUs, memory, or an unavailable model/node)")
+        raise BookingError(409, "No lab PC can take this booking: too many GPUs or too much memory, or that model or PC is not available to you")
     # Budget-aware placement: only GPUs this person can pay for are considered at all.
     cap = budget_cap(db, user, p, pct)
     capped = replace(probe, max_rate=cap)
@@ -428,6 +429,97 @@ def _start_queued(db: Session, b: Booking, pl, now: datetime) -> bool:
     events.record(db, "job", f"'{b.title}' left the queue and starts on {node.name}", node_id=node.id, booking_id=b.id,
                   user_id=b.user_id)
     return True
+
+
+# ---- someone at the PC in person -------------------------------------------------------
+def move_away_from_walk_in(db: Session, settings: Settings, b: Booking, now: datetime) -> bool:
+    """A booking is about to start, but a person sitting at that PC is using one of its GPUs.
+
+    Take free GPUs of the same kind instead (same PC or another one), for the same time slot. The
+    booking is already paid, so its price stays. Nothing moves when the user chose this PC, or when
+    no other GPU is free: then it starts where it was and shares the GPU.
+    """
+    if b.node_filter is not None or b.start_at is None:
+        return False
+    strategy = settings_store.get(db, "scheduler_strategy")
+    nodes = build_view(db, now, exclude={b.id})
+    req = replace(_request(b, b.user.role, settings, b.start_at, now, exact=True, guard=True, user=b.user),
+                  max_rate=None)
+    pl = find_placement(nodes, req, strategy)
+    if pl is None or set(pl.gpu_ids) == {g.id for g in b.gpus}:
+        events.record(db, "job", f"'{b.title}': someone at {b.node.name} is using its GPU in person and no other "
+                                 "GPU is free, so it starts there anyway", level="warn", node_id=b.node_id,
+                      booking_id=b.id, user_id=b.user_id)
+        return False
+    old = b.node.name
+    new_node = db.get(Node, pl.node_id)
+    b.node = new_node
+    b.gpus = [db.get(Gpu, gid) for gid in pl.gpu_ids]
+    db.flush()
+    events.record(db, "job", f"'{b.title}' moved from {old} to {new_node.name}: someone at {old} was using "
+                             "the booked GPU in person", level="warn", node_id=new_node.id, booking_id=b.id,
+                  user_id=b.user_id)
+    return True
+
+
+# ---- add time to a session or reservation ------------------------------------------------
+EXTEND_STEPS = (15, 30, 60, 120)
+
+
+def extension_options(db: Session, b: Booking, now: datetime) -> list[dict]:
+    """How much longer the booking can get on the same GPUs, and what each step costs."""
+    if b.status not in ("scheduled", "starting", "running") or b.end_at is None or b.node is None:
+        return []
+    longest = settings_store.get_int(db, "max_booking_minutes") - b.duration_min
+    nodes = build_view(db, now, exclude={b.id})
+    views = {g.id: g for n in nodes for g in n.gpus}
+    pct = pricing.multiplier_pct(db, b.user.role)
+    out = []
+    for step in EXTEND_STEPS:
+        if step > longest:
+            break
+        new_end = b.end_at + timedelta(minutes=step)
+        if not all(views.get(g.id) is not None and views[g.id].is_free(b.end_at, new_end) for g in b.gpus):
+            break  # a longer step would cross the same next booking or the owner's own hours
+        out.append({"minutes": step, "price": pricing.compute_price(b.node.rate, b.gpu_count, step, pct),
+                    "end_at": clock.iso(new_end)})
+    return out
+
+
+def extend(db: Session, b: Booking, minutes: int, seen_end_at: Optional[str], now: datetime) -> int:
+    """Add time to a booking. Returns the extra credits charged.
+
+    Compare-and-set on the end time: the request carries the end time the person saw, so a double
+    click (or two tabs) cannot add, and pay for, the same extension twice.
+    """
+    acquire_lock(db)
+    db.refresh(b)
+    if b.status not in ("scheduled", "starting", "running"):
+        raise BookingError(409, "Only a booking that has not ended can get more time")
+    if seen_end_at is not None and seen_end_at != clock.iso(b.end_at):
+        raise BookingError(409, f"This booking already ends at a new time ({clock.iso(b.end_at)}). Check it and try again.",
+                           {"end_at": clock.iso(b.end_at)})
+    if b.status in ("starting", "running") and b.node is not None:
+        from .agent_build import is_outdated
+        if is_outdated(b.node.agent_version):
+            raise BookingError(409, f"{b.node.name} needs the CampusGPU update before its sessions can get more time")
+    option = next((o for o in extension_options(db, b, now) if o["minutes"] == minutes), None)
+    if option is None:
+        raise BookingError(409, "The GPU is not free for that long after your booking (someone booked it, "
+                                "or it is the owner's own time). Try a shorter extension.")
+    price = option["price"]
+    if price > 0:
+        try:
+            ledger.post(db, b.user_id, -price, "charge", booking_id=b.id, note=f"{minutes} more minutes on {b.node.name}")
+        except ledger.InsufficientCredits:
+            raise BookingError(402, "Not enough credits for more time", {"needed": price})
+    b.price += price
+    b.duration_min += minutes
+    b.end_at = b.end_at + timedelta(minutes=minutes)
+    b.planned_end_at = b.end_at
+    events.record(db, "job", f"'{b.title}' extended by {minutes} min, now until {clock.iso(b.end_at)}",
+                  node_id=b.node_id, booking_id=b.id, user_id=b.user_id)
+    return price
 
 
 # ---- fault tolerance: move reservations away from unavailable nodes -----------------

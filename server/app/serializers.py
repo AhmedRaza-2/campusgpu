@@ -92,6 +92,8 @@ def booking_dict(b: Booking, *, owner_view: bool = True, with_user: bool = False
         "model_filter": b.model_filter, "bundle_name": b.bundle_name,
         "group_id": b.group_id, "attempt": b.attempt or 1, "retry_of": b.retry_of,
         "retried_by": b.retried_by or None, "idle_release_at": iso(b.idle_release_at) if b.status == "running" else None,
+        "idle_reason": (b.idle_reason or "idle") if b.status == "running" and b.idle_release_at else None,
+        "opened_at": iso(b.opened_at),
     }
     if owner_view:
         data.update({"command": b.command, "image": b.image})

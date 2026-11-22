@@ -2,7 +2,7 @@ import { FormEvent, useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { AdminDepts, api, AuditReport, Booking, CodeInfo, DeptBrief, errorText, Me, NodeInfo, PriceInfo } from "../api";
 import { useAuth } from "../App";
-import { CopyButton, Empty, Notice, SetupLinkPanel, StatusChip, UtilChart } from "../components";
+import { Empty, Notice, SetupLinkPanel, StatusChip, UtilChart } from "../components";
 import { credits, cx, fmtAgo, fmtTime, fmtWhen, gb, shortGpuName, usePoll } from "../util";
 import { RequestReview } from "./Requests";
 
@@ -21,15 +21,16 @@ interface EventRow { id: number; ts: string; level: string; kind: string; messag
 interface SettingsInfo { values: Record<string, string>; meta: Record<string, { default: string; label: string; kind: string; help: string }> }
 
 const TABS = [
-  ["overview", "Overview"],
-  ["nodes", "Lab PCs"],
+  ["todo", "To do"],
   ["people", "People"],
+  ["nodes", "Lab PCs"],
   ["departments", "Departments"],
-  ["requests", "Credit requests"],
-  ["prices", "GPU prices"],
-  ["settings", "Settings"],
-  ["activity", "Activity"],
+  ["settings", "Prices and rules"],
+  ["records", "Records"],
 ] as const;
+
+/** Links from before the tabs were merged still land on the right one. */
+const OLD_TABS: Record<string, string> = { overview: "todo", requests: "todo", prices: "settings", activity: "records" };
 
 /** Departments for selects (people, lab PCs). */
 function useDepartments() {
@@ -38,13 +39,14 @@ function useDepartments() {
 
 export default function Admin() {
   const [params, setParams] = useSearchParams();
-  const tab = params.get("tab") ?? "overview";
+  const raw = params.get("tab") ?? "todo";
+  const tab = OLD_TABS[raw] ?? raw;
   return (
     <div className="page">
       <div className="page__head">
         <div>
           <h1 className="page__title">Admin</h1>
-          <p className="page__lead">Run the pool: connect lab PCs, set up departments and their managers, hand out credits, set GPU prices and rules.</p>
+          <p className="page__lead">What needs you first, then people, lab PCs, departments, prices and rules.</p>
         </div>
       </div>
       <div className="tabs" role="tablist" aria-label="Admin sections">
@@ -54,19 +56,65 @@ export default function Admin() {
           </button>
         ))}
       </div>
-      {tab === "overview" && <OverviewTab />}
+      {tab === "todo" && <TodoTab />}
       {tab === "nodes" && <NodesTab />}
       {tab === "people" && <PeopleTab />}
       {tab === "departments" && <DepartmentsTab />}
-      {tab === "requests" && <RequestsTab />}
-      {tab === "prices" && <PricesTab />}
-      {tab === "settings" && <SettingsTab />}
-      {tab === "activity" && <ActivityTab />}
+      {tab === "settings" && <><PricesTab /><SettingsTab /></>}
+      {tab === "records" && <RecordsTab />}
     </div>
   );
 }
 
-/* ---------- overview ---------------------------------------------------------------------- */
+/* ---------- to do: what needs the admin, then how the pool is doing ----------------------------- */
+function TodoTab() {
+  const nodes = usePoll(() => api.get<NodeInfo[]>("/api/admin/nodes"), 15000);
+  const people = usePoll(() => api.get<Me[]>("/api/admin/users?status=pending"), 15000);
+  const requests = usePoll(() => api.get<{ id: number }[]>("/api/credits/review?status=pending"), 15000);
+  const offline = nodes.data?.filter((n) => n.status === "offline" && n.admin_state === "active") ?? [];
+  const outdated = nodes.data?.filter((n) => n.agent_outdated && n.status === "online") ?? [];
+  const resting = nodes.data?.filter((n) => n.admin_state !== "active") ?? [];
+  const loaded = nodes.data && people.data && requests.data;
+  const nothing = loaded && offline.length === 0 && outdated.length === 0 && people.data!.length === 0 && requests.data!.length === 0;
+  return (
+    <>
+      <AccessRequests onDone={people.reload} />
+      {requests.data && requests.data.length > 0 && (
+        <section className="section access-requests" aria-labelledby="credit-title">
+          <h2 className="section__title" id="credit-title">Credit requests waiting ({requests.data.length})</h2>
+          <RequestReview compact onChange={requests.reload} />
+        </section>
+      )}
+      <div className="todo" aria-label="Lab PCs that need you">
+        {offline.length > 0 && (
+          <div className="todo__item">
+            <p className="todo__text"><strong>{offline.length === 1 ? `${offline[0].name} is offline` : `${offline.length} lab PCs are offline`}</strong>{" "}
+              ({offline.map((n) => `${n.name}, last seen ${fmtAgo(n.last_seen)}`).slice(0, 3).join("; ")}). Check that the PC is switched on and connected.</p>
+            <Link className="btn btn--small" to="/admin?tab=nodes">Lab PCs</Link>
+          </div>
+        )}
+        {outdated.length > 0 && (
+          <div className="todo__item">
+            <p className="todo__text"><strong>{outdated.length === 1 ? `${outdated[0].name} needs the update` : `${outdated.length} lab PCs need the update`}</strong>.
+              Until then they cannot give sessions more time or save checkpoints. The owner runs it from Share a GPU; for lab PCs, use a new setup link.</p>
+            <Link className="btn btn--small" to="/admin?tab=nodes">Lab PCs</Link>
+          </div>
+        )}
+        {resting.length > 0 && (
+          <div className="todo__item todo__item--ok">
+            <p className="todo__text">{resting.map((n) => n.name).join(", ")} {resting.length === 1 ? "is" : "are"} in maintenance or switched off, so not bookable.</p>
+          </div>
+        )}
+        {nothing && (
+          <div className="todo__item todo__item--ok"><p className="todo__text"><strong>Nothing needs you right now.</strong> Nobody is waiting for approval or credits, and every lab PC is online.</p></div>
+        )}
+      </div>
+      <OverviewTab />
+    </>
+  );
+}
+
+/* ---------- how the pool is doing ------------------------------------------------------------- */
 function OverviewTab() {
   const ov = usePoll(() => api.get<AdminOverview>("/api/admin/overview"), 10000);
   const open = usePoll(() => api.get<Booking[]>("/api/admin/bookings?status=open"), 5000);
@@ -95,10 +143,7 @@ function OverviewTab() {
           <div><dt>Average wait</dt><dd>{o.avg_wait_min} min</dd></div>
           <div><dt>Credits earned, 24 h</dt><dd>{o.revenue_24h}</dd></div>
           <div><dt>Credits earned, 7 days</dt><dd>{o.revenue_7d}</dd></div>
-          <div>
-            <dt>Waiting for approval</dt>
-            <dd>{o.users.pending > 0 ? <Link to="/admin?tab=people">{o.users.pending} {o.users.pending === 1 ? "person" : "people"}</Link> : "Nobody"}</dd>
-          </div>
+          <div><dt>People</dt><dd>{o.users.total}</dd></div>
         </dl>
       )}
       {o && <section className="section"><UtilChart series={o.series} /></section>}
@@ -182,18 +227,9 @@ function NodesTab() {
           </label>
           <button className="btn btn--primary">Create setup link</button>
         </form>
-        {made && (
-          <>
-            <SetupLinkPanel made={made} statusUrl={`/api/admin/enrollment-codes/${made.code}`} />
-            <details>
-              <summary className="small">Install by hand from a copy of the agent folder</summary>
-              <p className="small">Code <strong className="code">{made.code}</strong>. In PowerShell as administrator, from the <code>agent</code> folder:</p>
-              <div className="cmdline"><code>{made.installer_command}</code><CopyButton text={made.installer_command} /></div>
-            </details>
-          </>
-        )}
+        {made && <SetupLinkPanel made={made} statusUrl={`/api/admin/enrollment-codes/${made.code}`} />}
         {codes.data && codes.data.length > 0 && (
-          <p className="small muted">Unused codes: {codes.data.map((c) => `${c.code}${c.label ? ` (${c.label})` : ""}`).join(", ")}</p>
+          <p className="small muted">{codes.data.length} setup link{codes.data.length === 1 ? " has" : "s have"} not been used yet; unused links expire by themselves.</p>
         )}
       </section>
 
@@ -203,7 +239,7 @@ function NodesTab() {
         <div className="tablewrap">
           <table className="table table--nodes">
             <thead>
-              <tr><th>Lab PC</th><th>GPUs</th><th>Seen</th><th>Price per GPU-hour</th><th>Who may use it</th><th>State</th><th>Outside users</th><th>Agent</th></tr>
+              <tr><th>Lab PC</th><th>GPUs</th><th>Status</th><th>Who may use it</th><th>State</th><th>Price per GPU-hour</th></tr>
             </thead>
             <tbody>
               {nodes.data.map((n) => (
@@ -213,8 +249,30 @@ function NodesTab() {
                     <span className="table__sub">{n.lab || "No lab set"}, {n.hostname}</span>
                     {n.owner_email && <span className="table__sub">Shared by {n.owner_email}</span>}
                   </td>
-                  <td>{n.gpus.length ? n.gpus.map((g) => `${shortGpuName(g.name)} (${g.state})`).join(", ") : "None reported"}</td>
-                  <td>{n.status === "online" ? "Online" : `Offline, last seen ${fmtAgo(n.last_seen)}`}</td>
+                  <td>{n.gpus.length ? n.gpus.map((g) => shortGpuName(g.name)).join(", ") : "None reported"}</td>
+                  <td>
+                    {n.status === "online" ? "Online" : n.status === "offline" ? `Offline, last seen ${fmtAgo(n.last_seen)}` : "Not in the pool"}
+                    {n.agent_outdated && <span className="table__sub"><span className="chip chip--warn">Update available</span></span>}
+                  </td>
+                  <td>
+                    <select value={n.department?.id ?? 0} aria-label={`Who may use ${n.name}`} onChange={(e) => patch(n, { department_id: Number(e.target.value) })}>
+                      <option value={0}>Everyone</option>
+                      {depts.data?.map((d) => <option key={d.id} value={d.id}>Only {d.code || d.name}</option>)}
+                    </select>
+                    {n.runner === "docker" && (
+                      <label className="check check--small">
+                        <input type="checkbox" checked={n.allow_external} onChange={(e) => patch(n, { allow_external: e.target.checked })} />
+                        Outside users too
+                      </label>
+                    )}
+                  </td>
+                  <td>
+                    <select value={n.admin_state} aria-label={`State of ${n.name}`} onChange={(e) => patch(n, { admin_state: e.target.value })}>
+                      <option value="active">In the pool</option>
+                      <option value="maintenance">Maintenance</option>
+                      <option value="disabled">Switched off</option>
+                    </select>
+                  </td>
                   <td>
                     <input
                       key={`${n.id}-${n.rate}-${n.rate_mode}`}
@@ -227,37 +285,17 @@ function NodesTab() {
                     />
                     <span className="table__sub">
                       {n.rate_mode === "manual"
-                        ? <>Fixed price. <button type="button" className="linkbtn" onClick={() => patch(n, { rate_mode: "auto" })}>Use the GPU price list</button></>
-                        : "From the GPU price list"}
+                        ? <>Fixed for this PC. <button type="button" className="linkbtn" onClick={() => patch(n, { rate_mode: "auto" })}>Use the price list</button></>
+                        : "From the price list"}
                     </span>
                   </td>
-                  <td>
-                    <select value={n.department?.id ?? 0} aria-label={`Who may use ${n.name}`} onChange={(e) => patch(n, { department_id: Number(e.target.value) })}>
-                      <option value={0}>Everyone</option>
-                      {depts.data?.map((d) => <option key={d.id} value={d.id}>Only {d.code || d.name}</option>)}
-                    </select>
-                  </td>
-                  <td>
-                    <select value={n.admin_state} aria-label={`State of ${n.name}`} onChange={(e) => patch(n, { admin_state: e.target.value })}>
-                      <option value="active">In the pool</option>
-                      <option value="maintenance">Maintenance</option>
-                      <option value="disabled">Switched off</option>
-                    </select>
-                  </td>
-                  <td>
-                    <label className="check">
-                      <input type="checkbox" checked={n.allow_external} onChange={(e) => patch(n, { allow_external: e.target.checked })} />
-                      Allowed
-                    </label>
-                  </td>
-                  <td>{(n.agent_version || "?").split("+")[0]}{n.agent_outdated && <> <span className="chip chip--warn" title="Older agent code than this server hands out. Open Share a GPU or run the update on that PC.">Update available</span></>}<span className="table__sub">{n.runner === "docker" ? "Docker" : "Native"}{n.gpu_source === "simulated" ? ", simulated GPUs" : ""}{n.tunnel ? ", tunnel up" : ""}</span></td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
       )}
-      <p className="small muted">Maintenance keeps running jobs but takes no new bookings; reservations move to other lab PCs. Allow outside users only on PCs that run jobs in Docker.</p>
+      <p className="small muted">Maintenance and Switched off never cut a running session: it finishes, and bookings move to other lab PCs.</p>
     </>
   );
 }
@@ -323,7 +361,7 @@ function PeopleTab() {
       {users.data && users.data.length > 0 && (
         <div className="tablewrap">
           <table className="table">
-            <thead><tr><th>Person</th><th>Role</th><th>Department</th><th>Account</th><th className="num">Balance</th><th>Credit line</th><th /></tr></thead>
+            <thead><tr><th>Person</th><th>Role</th><th>Department</th><th>Account</th><th className="num">Balance</th><th /></tr></thead>
             <tbody>
               {users.data.map((u) => (
                 <tr key={u.id}>
@@ -356,18 +394,22 @@ function PeopleTab() {
                     </select>
                   </td>
                   <td className="num">{u.balance}</td>
-                  <td>
-                    <input className="input--small" type="number" min={0} defaultValue={u.credit_limit} aria-label={`Credit line of ${u.email}`}
-                      onBlur={(e) => Number(e.target.value) !== u.credit_limit && patch(u, { credit_limit: Number(e.target.value) })} />
-                  </td>
                   <td className="num">
-                    <button className="btn btn--ghost btn--small" onClick={() => adjust(u)}>Give credits</button>
-                    {u.sign_in === "password" && (
-                      <button className="btn btn--ghost btn--small"
-                        onClick={() => window.confirm(`Reset the password of ${u.email}? They choose a new one with the invite key.`) && patch(u, { reset_password: true })}>
-                        Reset password
-                      </button>
-                    )}
+                    <button className="btn btn--small" onClick={() => adjust(u)}>Give credits</button>
+                    <details className="rowmore">
+                      <summary>More</summary>
+                      <label className="field field--inline">
+                        <span className="field__label">May go below zero by</span>
+                        <input className="input--small" type="number" min={0} defaultValue={u.credit_limit} aria-label={`Credit line of ${u.email}`}
+                          onBlur={(e) => Number(e.target.value) !== u.credit_limit && patch(u, { credit_limit: Number(e.target.value) })} />
+                      </label>
+                      {u.sign_in === "password" && (
+                        <button className="btn btn--ghost btn--small"
+                          onClick={() => window.confirm(`Reset the password of ${u.email}? They choose a new one the next time they sign in.`) && patch(u, { reset_password: true })}>
+                          Reset password
+                        </button>
+                      )}
+                    </details>
                   </td>
                 </tr>
               ))}
@@ -375,9 +417,7 @@ function PeopleTab() {
           </table>
         </div>
       )}
-      <p className="small muted">
-        A manager hands out their department's budget and answers its members' credit requests. A credit line lets someone go below zero up to that amount.
-      </p>
+      <p className="small muted">A manager gives out their department's budget and answers its members' credit requests.</p>
     </>
   );
 }
@@ -469,9 +509,7 @@ function DepartmentsTab() {
           </label>
           <button className="btn btn--primary">Add department</button>
         </form>
-        <p className="small muted">
-          Then give it a budget, and make a teacher or the head of department its manager under People. People choose their department after they sign in.
-        </p>
+        <p className="small muted">Then add a budget here, and make a teacher its manager under People.</p>
       </section>
       {msg && <Notice kind={msg.kind}>{msg.text}</Notice>}
       {list.error && <Notice kind="error">{list.error}</Notice>}
@@ -512,17 +550,15 @@ function DepartmentsTab() {
       )}
       {data && (
         <p className="small muted">
-          Fair share: when the pool is full, departments that used less than their share of GPU time recently go first
-          (people without a department: {data.no_department.members}, priority +{data.no_department.fairshare.bonus ?? 0}).
-          A share of 2 means twice the GPU time of a share of 1. Settings has how fast past use is forgotten.
+          When every GPU is busy, departments that used less than their share recently go first. A share of 2 gets twice the time of a share of 1.
         </p>
       )}
     </>
   );
 }
 
-/* ---------- credit requests and the audit ------------------------------------------------------------------ */
-function RequestsTab() {
+/* ---------- records: what happened, and the check of the credit books ------------------------------------- */
+function RecordsTab() {
   const [report, setReport] = useState<AuditReport | null>(null);
   const [error, setError] = useState<string | null>(null);
   const check = async () => {
@@ -535,14 +571,9 @@ function RequestsTab() {
   };
   return (
     <>
-      <p className="small">
-        Requests from people without a department, managers' own requests, and requests for department budgets come here.
-        You can also answer any member's request; credits you approve are new credits, not taken from a department budget.
-      </p>
-      <RequestReview />
-      <section className="section">
+      <section className="section enroll">
         <h2 className="section__title">Check the credit books</h2>
-        <p className="small">Every balance must equal its history, every transfer must add up to zero, and every approved request must be paid exactly once.</p>
+        <p className="small">Every balance must match its history, and every approved request must be paid exactly once.</p>
         <button type="button" className="btn" onClick={check}>Run the check</button>
         {error && <Notice kind="error">{error}</Notice>}
         {report && (
@@ -560,7 +591,22 @@ function RequestsTab() {
           </>
         )}
       </section>
+      <section className="section">
+        <h2 className="section__title">What happened</h2>
+        <RequestHistory />
+        <ActivityTab />
+      </section>
     </>
+  );
+}
+
+/** Credit requests already answered (kept for the record). */
+function RequestHistory() {
+  return (
+    <details className="section">
+      <summary className="small">Credit requests answered recently</summary>
+      <RequestReview />
+    </details>
   );
 }
 
@@ -594,12 +640,11 @@ function PricesTab() {
   const d = info.data;
   return (
     <>
+      <h2 className="section__title">GPU prices</h2>
       <p className="small">
-        A GPU costs the price of the first line whose text is part of its model name (the most specific line wins, so
-        "RTX 4090" beats "RTX"). GPUs not on the list cost {d?.default_rate ?? "the default"} credits per GPU-hour (Settings).
-        A booking costs price x GPUs x hours x the role's price %.
+        Credits per GPU-hour by model name ("RTX 4090" beats "RTX"). Models not on the list cost {d?.default_rate ?? "the default"}.
       </p>
-      <form onSubmit={save} className="section">
+      <form onSubmit={save}>
         <div className="tablewrap">
           <table className="table">
             <thead><tr><th>Model name contains</th><th>Credits per GPU-hour</th><th /></tr></thead>
@@ -622,8 +667,8 @@ function PricesTab() {
         </div>
         {msg && <Notice kind={msg.kind}>{msg.text}</Notice>}
       </form>
-      <section className="section">
-        <h2 className="section__title">GPU models in the pool</h2>
+      <details className="section">
+        <summary className="section__title">GPU models in the pool</summary>
         {d && d.models.length === 0 && <Empty title="No GPUs have reported yet." />}
         {d && d.models.length > 0 && (
           <div className="tablewrap">
@@ -644,8 +689,8 @@ function PricesTab() {
             </table>
           </div>
         )}
-        <p className="small muted">Suggestions grow with GPU memory: more memory fits bigger models, so those GPUs are scarcer.</p>
-      </section>
+        <p className="small muted">Suggested prices grow with GPU memory.</p>
+      </details>
     </>
   );
 }
@@ -676,28 +721,73 @@ function SettingsTab() {
   };
 
   if (!info) return msg ? <Notice kind={msg.kind}>{msg.text}</Notice> : <p className="muted">Loading settings</p>;
+  const field = (key: string) => {
+    const m = info.meta[key];
+    if (!m) return null;
+    return (
+      <label className="field settings__field" key={key}>
+        <span className="field__label">{m.label}</span>
+        {m.kind.startsWith("choice:") ? (
+          <select value={values[key]} onChange={(e) => setValues({ ...values, [key]: e.target.value })}>
+            {m.kind.slice(7).split("|").map((c) => <option key={c} value={c}>{c.replace("_", " ")}</option>)}
+          </select>
+        ) : (
+          <input type="number" value={values[key]} onChange={(e) => setValues({ ...values, [key]: e.target.value })} />
+        )}
+        {m.help && <span className="field__hint">{m.help}</span>}
+      </label>
+    );
+  };
+  const grouped = new Set(SETTING_GROUPS.flatMap((g) => g.keys));
+  const others = Object.keys(info.meta).filter((k) => !grouped.has(k));
   return (
-    <form className="settings" onSubmit={save}>
-      {Object.entries(info.meta).map(([key, m]) => (
-        <label className="field settings__field" key={key}>
-          <span className="field__label">{m.label}</span>
-          {m.kind.startsWith("choice:") ? (
-            <select value={values[key]} onChange={(e) => setValues({ ...values, [key]: e.target.value })}>
-              {m.kind.slice(7).split("|").map((c) => <option key={c} value={c}>{c.replace("_", " ")}</option>)}
-            </select>
-          ) : (
-            <input type="number" value={values[key]} onChange={(e) => setValues({ ...values, [key]: e.target.value })} />
-          )}
-          {m.help && <span className="field__hint">{m.help}</span>}
-        </label>
-      ))}
+    <form className="section" onSubmit={save}>
+      <h2 className="section__title">Rules</h2>
+      {SETTING_GROUPS.map((g) => {
+        const body = <div className="settings">{g.keys.map(field)}</div>;
+        return g.advanced ? (
+          <details className="setgroup" key={g.title}>
+            <summary className="setgroup__title">{g.title}</summary>
+            <p className="setgroup__lead">{g.lead}</p>
+            {body}
+          </details>
+        ) : (
+          <section className="setgroup" key={g.title}>
+            <h3 className="setgroup__title">{g.title}</h3>
+            <p className="setgroup__lead">{g.lead}</p>
+            {body}
+          </section>
+        );
+      })}
+      {others.length > 0 && (
+        <details className="setgroup">
+          <summary className="setgroup__title">Other</summary>
+          <div className="settings">{others.map(field)}</div>
+        </details>
+      )}
       <div className="settings__save">
         {msg && <Notice kind={msg.kind}>{msg.text}</Notice>}
-        <button className="btn btn--primary">Save settings</button>
+        <button className="btn btn--primary">Save rules</button>
       </div>
     </form>
   );
 }
+
+const SETTING_GROUPS: { title: string; lead: string; keys: string[]; advanced?: boolean }[] = [
+  { title: "Credits", lead: "What people get and pay.", keys: [
+    "welcome_credits_internal", "welcome_credits_external", "price_multiplier_student", "price_multiplier_faculty",
+    "price_multiplier_external", "price_multiplier_admin", "default_node_rate", "owner_share_pct", "max_credit_request",
+    "max_pending_requests"] },
+  { title: "Bookings", lead: "How long, how far ahead, how many.", keys: [
+    "min_booking_minutes", "max_booking_minutes", "max_advance_days", "max_gpus_per_booking", "max_open_bookings_per_user",
+    "cancel_free_minutes", "cancel_late_refund_pct"] },
+  { title: "Sessions nobody uses", lead: "Notebooks that are never opened, or left open and unused, go back to the pool with a refund.", keys: [
+    "no_show_minutes", "idle_warn_minutes", "idle_release_minutes", "idle_util_pct"] },
+  { title: "Sharing computers", lead: "Members who add their own computer.", keys: ["who_can_share"] },
+  { title: "Queue, fairness and parallel jobs", lead: "Usually fine as they are.", advanced: true, keys: [
+    "queue_policy", "queue_aging_per_min", "queue_max_wait_minutes", "scheduler_strategy", "fairshare_weight",
+    "fairshare_half_life_hours", "max_parallel_runs", "max_part_retries", "topup_min", "topup_max"] },
+];
 
 /* ---------- activity -------------------------------------------------------------------------------- */
 function ActivityTab() {

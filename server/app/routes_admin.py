@@ -11,7 +11,7 @@ from sqlalchemy import func, select
 from . import accounts, clock, cluster, events, ledger, lifecycle, prices, routes_join, scheduling, settings_store
 from .clock import iso
 from .deps import DB, AdminUser, Ctx
-from .models import (OCCUPYING, TERMINAL, Booking, Department, EnrollmentCode, Event, Gpu, GpuPrice, LedgerEntry,
+from .models import (TERMINAL, Booking, Department, EnrollmentCode, Event, Gpu, GpuPrice, LedgerEntry,
                      MetricSample, Node, User)
 from .routes_cluster import gpu_states
 from .serializers import booking_dict, node_dict, user_dict

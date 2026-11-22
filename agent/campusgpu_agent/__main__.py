@@ -12,7 +12,7 @@ import sys
 
 import psutil
 
-from . import __version__, api, full_version
+from . import api, full_version
 from .agent import Agent, make_probe
 from .config import AgentConfig, default_home
 from .gpu import NvidiaSmiProbe, SimulatedProbe

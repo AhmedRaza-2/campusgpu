@@ -34,12 +34,21 @@ university through one website. This page says what each kind of user does, step
    with free credits.
 2. **Choose your department** in the bar at the top (once). Its manager can then give you credits,
    and you can use lab PCs that are only for your department.
-3. **Use a GPU**:
+3. **Use a GPU**. You never have to go to the lab: everything happens in your browser.
    - *Open JupyterLab* on the *GPU pool* page gives you a notebook in your browser within a minute.
-   - Or open *Book* and upload a `.py`, `.ipynb` or `.zip`. Choose "as soon as possible" or a
-     time, the number of GPUs and how long.
-   - *Use several GPUs at the same time?* lets you try several settings at once, or split your data
-     across several GPUs and get one merged result.
+   - Or open *Book*: (1) a notebook or a script (upload a `.py`, `.ipynb` or `.zip`), (2) how long,
+     (3) now or later.
+   - *More options* lets you pick a GPU model or PC, or run on several GPUs at once (try several
+     settings, or split your data and get one merged result).
+   - **Open your notebook in time.** A JupyterLab session nobody opens within 15 minutes of its start
+     goes back to the pool, and everything except the first 15 minutes is refunded.
+   - **Inside JupyterLab** a small CampusGPU bar shows the time left. Closing the tab does not stop the
+     session: open it again from *My sessions*.
+   - **Leaving it open does not keep it.** If nothing happens for 30 minutes (no cell runs, no saves,
+     the GPU idle), you get a warning at 20 minutes with *I'm still here*; then the GPU goes back
+     to the pool and the rest is refunded. Training that keeps the GPU busy is never stopped.
+   - **Need more time?** On the session page, *Need more time?* adds 15 minutes to 2 hours when nobody
+     has booked the GPU right after you. You pay for the extra time only.
 4. **Watch it** under *My sessions*: live output, then *Download results*.
    If the computer your job runs on goes away (it is switched off, or loses the network), the job
    **continues on another GPU by itself** and you are not charged twice. If your script saves its
@@ -58,7 +67,9 @@ university through one website. This page says what each kind of user does, step
      have not started yet move to another computer, or are cancelled with a full refund.
    - **When**: at any time, or only during set hours (for example 18:00 to 08:00);
    - **Who may use it**: everyone at the university, or only your department.
-3. The price is set by the university for your GPU model. You earn a share of what people pay
+3. Using your own GPU while it is shared is fine: a session that is about to start takes another
+   free GPU if there is one. If you need the computer for longer, choose *Paused*.
+4. The price is set by the university for your GPU model. You earn a share of what people pay
    (shown on the page). When you book your own computer through the website you pay the normal
    price and earn nothing from it.
 
@@ -80,20 +91,24 @@ An admin makes you a manager of your department. You then have a *Department* pa
 
 ## Admins
 
-0. **Access requests**: nobody can sign themselves up. Approve or decline people under
-   **People > Waiting for approval** (the Admin menu shows how many are waiting). Approved people get
-   the welcome credits. Addresses on the server's admin list (`CGPU_ADMIN_EMAILS`) are let in at once.
+0. **To do** (the first tab) lists what needs you: people waiting for approval and credit
+   requests (answer them right there), lab PCs that are offline or need the update. Nobody can sign
+   themselves up; approved people get the welcome credits. Addresses on the server's admin list
+   (`CGPU_ADMIN_EMAILS`) are let in at once.
 1. **Departments**: add them (name and short code), give each a budget, and set its share of
    the pool (a share of 2 gets twice the GPU time of a share of 1 when everybody wants GPUs).
 2. **People**: put people in departments, tick *Manager* for the teacher or head who hands out
    the department's credits, give credits directly, approve outside users, reset passwords.
-3. **GPU prices**: one line per model, for example "RTX 3060" = 20 and "RTX 4090" = 60. Use
+3. **Prices and rules > GPU prices**: one line per model, for example "RTX 3060" = 20 and "RTX 4090" = 60. Use
    *Add suggested prices* for the models in the pool. Every computer follows the list
    automatically. To fix one PC's price, type it on *Lab PCs*.
 4. **Lab PCs**: add university computers with a setup link, take them out for maintenance, or
    limit one to a department.
-5. **Credit requests**: answer requests from people without a department, managers' own
-   requests, and requests for department budgets. *Run the check* verifies the books: every
-   balance matches its history, every transfer adds up, every approved request was paid exactly once.
-6. **Settings**: welcome credits, price percentages, fair-share weight and memory, booking limits,
-   idle release.
+5. **Credit requests** appear under *To do*: requests from people without a department, managers'
+   own requests, and requests for department budgets. **Records > Run the check** verifies the books:
+   every balance matches its history, every transfer adds up, every approved request was paid exactly once.
+6. **Prices and rules**: credits (welcome credits, price percentages), bookings (length, how far
+   ahead), sessions nobody uses (no-show and idle times). Queue and fairness settings are folded
+   away; they are usually fine as they are.
+7. There is no "buy credits" on the public site: credits come from managers and admins. (The demo
+   payment page exists only for local demos.)
